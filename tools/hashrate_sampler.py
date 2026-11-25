@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Hashrate sampler and acceptance-gate comparator for a Bitaxe.
+"""Hashrate comparison for a Bitaxe.
 
-Sampling (60 min baseline, default 5 s interval):
+The miner already keeps rolling averages internally (`hashRate_1m/10m/1h`,
+`errorPercentage`), so there is no need to sample for an hour: a short window
+captures variance, share-rate deltas and the device's own 1 h figure.
 
-    ./tools/hashrate_sampler.py --host 192.168.0.189 --minutes 60 \
+    ./tools/hashrate_sampler.py --host 192.168.0.189 --minutes 5 \
         --out data/baseline-2.14.2.json --label "stock v2.14.2"
 
 Applying the integration acceptance gates against a baseline:
@@ -88,6 +90,10 @@ def sample(host: str, minutes: float, interval: float, label: str) -> dict:
 
     summary = {
         "label": label,
+        # Rolling averages maintained inside the miner, independent of this window.
+        "reported_1h_mean": _mean(col("hashRate_1h")),
+        "reported_10m_mean": _mean(col("hashRate_10m")),
+        "reported_1m_mean": _mean(col("hashRate_1m")),
         "host": host,
         "started": first["t"],
         "finished": last["t"],
@@ -118,19 +124,29 @@ def _mean(values):
     return statistics.fmean(values) if values else None
 
 
+def _reference_hashrate(summary: dict):
+    """Prefer the device's own rolling 1 h average, fall back to 10 m, then 1 m."""
+    for key, name in (("reported_1h_mean", "1h"), ("reported_10m_mean", "10m"), ("reported_1m_mean", "1m")):
+        value = summary.get(key)
+        if value:
+            return value, name
+    return None, None
+
+
 def compare(base: dict, cand: dict) -> list[tuple[str, bool, str]]:
     b, c = base["summary"], cand["summary"]
     checks = []
 
-    b_hash, c_hash = b["hashrate_1h_mean"], c["hashrate_1h_mean"]
+    b_hash, b_window = _reference_hashrate(b)
+    c_hash, c_window = _reference_hashrate(c)
     if b_hash and c_hash:
         ratio = c_hash / b_hash
         ok = ratio >= GATES["hashrate_1h_ratio"]
-        checks.append(("hashrate_1h", ok,
-                       f"{c_hash:.1f} vs {b_hash:.1f} GH/s = {ratio * 100:.2f}% "
-                       f"(gate >= {GATES['hashrate_1h_ratio'] * 100:.0f}%)"))
+        checks.append(("hashrate", ok,
+                       f"{c_hash:.1f} ({c_window}) vs {b_hash:.1f} ({b_window}) GH/s = "
+                       f"{ratio * 100:.2f}% (gate >= {GATES['hashrate_1h_ratio'] * 100:.0f}%)"))
     else:
-        checks.append(("hashrate_1h", False, "missing hashrate samples"))
+        checks.append(("hashrate", False, "missing hashrate samples"))
 
     if b["error_mean"] is not None and c["error_mean"] is not None:
         delta_pp = c["error_mean"] - b["error_mean"]
@@ -160,7 +176,9 @@ def compare(base: dict, cand: dict) -> list[tuple[str, bool, str]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="bitaxe.local")
-    ap.add_argument("--minutes", type=float, default=60)
+    ap.add_argument("--minutes", type=float, default=5,
+                    help="sampling window; the device's own 1h/10m rolling averages "
+                         "are reported regardless of this window")
     ap.add_argument("--interval", type=float, default=5)
     ap.add_argument("--label", default="")
     ap.add_argument("--out", help="write samples + summary JSON here")

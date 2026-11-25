@@ -1,0 +1,141 @@
+diff --git a/application/edge_agent/components/http_server/http_server_core.c b/application/edge_agent/components/http_server/http_server_core.c
+index e29da35..9cbdb91 100644
+--- a/application/edge_agent/components/http_server/http_server_core.c
++++ b/application/edge_agent/components/http_server/http_server_core.c
+@@ -72,7 +72,7 @@ esp_err_t http_server_start(void)
+     }
+ 
+     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
+-    config.server_port = 80;
++    config.server_port = CONFIG_CLAW_HTTP_SERVER_PORT;
+     config.ctrl_port = HTTP_SERVER_CTRL_PORT;
+     config.max_uri_handlers = 48;
+     config.stack_size = 8192;
+diff --git a/components/claw_capabilities/cap_system/src/cap_system.c b/components/claw_capabilities/cap_system/src/cap_system.c
+index b292e93..d4eded9 100644
+--- a/components/claw_capabilities/cap_system/src/cap_system.c
++++ b/components/claw_capabilities/cap_system/src/cap_system.c
+@@ -406,7 +406,7 @@ static cJSON *cap_system_build_cpu_json(void)
+     UBaseType_t task_count = uxTaskGetNumberOfTasks();
+     TaskStatus_t *tasks = NULL;
+     UBaseType_t count = 0;
+-    uint32_t total_runtime = 0;
++    configRUN_TIME_COUNTER_TYPE total_runtime = 0;
+     uint64_t idle_runtime = 0;
+     double usage_percent = 0;
+ 
+diff --git a/components/common/app_claw/CMakeLists.txt b/components/common/app_claw/CMakeLists.txt
+index 2af9dac..e0ab520 100644
+--- a/components/common/app_claw/CMakeLists.txt
++++ b/components/common/app_claw/CMakeLists.txt
+@@ -50,6 +50,8 @@ idf_component_register(
+         "include"
+     REQUIRES
+         claw_hw_registry
++        espressif__esp_board_manager
++        cap_im_platform
+     PRIV_REQUIRES
+         console
+ )
+diff --git a/components/common/app_claw/Kconfig b/components/common/app_claw/Kconfig
+index 3bfc144..4e943c9 100644
+--- a/components/common/app_claw/Kconfig
++++ b/components/common/app_claw/Kconfig
+@@ -48,6 +48,19 @@ menu "App Claw Config"
+ 
+     menu "App Claw Capabilities"
+ 
++    config APP_CLAW_AUDIO_HUB
++        bool "Link audio hub (decoders/players)"
++        default y
++        help
++            Trim on memory-constrained targets that have no audio codec.
++
++    config APP_CLAW_CAP_BOARDS
++        bool "Enable board hardware skill capability"
++        default y
++        help
++            Requires an esp-board-manager generated board description.
++
++
+         config APP_CLAW_CAP_FILES
+             bool "Enable files capability"
+             default y
+diff --git a/components/common/app_claw/app_claw.c b/components/common/app_claw/app_claw.c
+index 78bb0e5..e12b09d 100644
+--- a/components/common/app_claw/app_claw.c
++++ b/components/common/app_claw/app_claw.c
+@@ -4,7 +4,9 @@
+  * SPDX-License-Identifier: Apache-2.0
+  */
+ #include "app_claw.h"
++#if CONFIG_APP_CLAW_AUDIO_HUB
+ #include "audio_hub.h"
++#endif
+ #include "app_claw_cli.h"
+ #include "app_capabilities.h"
+ #if CONFIG_APP_CLAW_SYSTEM_UI_ENABLE
+@@ -446,6 +448,7 @@ static void *s_save_config_user_ctx;
+ static app_claw_network_ready_fn s_network_ready;
+ static void *s_network_ready_user_ctx;
+ 
++#if CONFIG_APP_CLAW_AUDIO_HUB
+ static void app_claw_audio_start_service(void)
+ {
+     static const audio_hub_config_t config = {
+@@ -463,6 +466,11 @@ static void app_claw_audio_start_service(void)
+         ESP_LOGW(TAG, "audio_hub_start skipped: %s", esp_err_to_name(err));
+     }
+ }
++#else
++static void app_claw_audio_start_service(void)
++{
++}
++#endif
+ 
+ static esp_err_t app_claw_ensure_config_lock(void)
+ {
+diff --git a/components/common/app_claw/idf_component.yml b/components/common/app_claw/idf_component.yml
+index bf773af..fa87b9b 100644
+--- a/components/common/app_claw/idf_component.yml
++++ b/components/common/app_claw/idf_component.yml
+@@ -2,10 +2,19 @@ dependencies:
+   claw_hw_registry:
+     path: ../claw_hw_registry
+ 
++  # app_claw inspects the board manager's targets while configuring and links its
++  # driver lifecycle hooks, so the dependency has to be explicit and ordered.
++  espressif/esp_board_manager:
++    version: "^0.6"
++
+   audio_hub:
++    rules:
++      - if: $CONFIG{APP_CLAW_AUDIO_HUB} == True
+     path: ../audio_hub
+ 
+   cap_boards:
++    rules:
++      - if: $CONFIG{APP_CLAW_CAP_BOARDS} == True
+     path: ../../claw_capabilities/cap_boards
+ 
+   cap_files:
+diff --git a/components/lua_modules/lua_module_storage/src/lua_module_storage.c b/components/lua_modules/lua_module_storage/src/lua_module_storage.c
+index 3d71d89..0e87f64 100644
+--- a/components/lua_modules/lua_module_storage/src/lua_module_storage.c
++++ b/components/lua_modules/lua_module_storage/src/lua_module_storage.c
+@@ -284,11 +284,11 @@ static int lua_module_storage_listdir(lua_State *L)
+             return luaL_error(L, "failed to allocate listdir path buffer");
+         }
+ 
+-        if (path_len > 0 && path[path_len - 1] == '/') {
+-            snprintf(full_path, full_len, "%s%s", path, entry->d_name);
+-        } else {
+-            snprintf(full_path, full_len, "%s/%s", path, entry->d_name);
++        strlcpy(full_path, path, full_len);
++        if (path_len > 0 && path[path_len - 1] != '/') {
++            strlcat(full_path, "/", full_len);
+         }
++        strlcat(full_path, entry->d_name, full_len);
+ 
+         if (stat(full_path, &st) == 0) {
+             lua_module_storage_push_stat_table(L, entry->d_name, &st);
