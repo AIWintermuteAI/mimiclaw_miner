@@ -1,0 +1,14 @@
+# Upstream sources are pinned clones, not tracked content (see VERSIONS.md)
+/src/
+
+# Build products and device dumps live here; manifests (.sha256) are tracked instead
+/firmware/**/*.bin
+/firmware/**/*.elf
+/firmware/**/*.map
+/data/*.json
+/data/*.csv
+
+# Local tooling
+.venv/
+__pycache__/
+*.pyc
