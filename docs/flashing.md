@@ -1,0 +1,75 @@
+# Flashing and recovery
+
+## Before the first custom flash
+
+```bash
+# 1. identify the board over USB (expect 16MB flash, MAC matches AxeOS)
+esptool.py --chip esp32s3 -p /dev/ttyACM0 flash_id
+
+# 2. full recovery image of the stock firmware (config included)
+esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 921600 \
+    read_flash 0 0x1000000 firmware/stock/bitaxe-gamma602-v2.12.2-full-16MB.bin
+sha256sum firmware/stock/*.bin > firmware/stock/SHA256SUMS
+```
+
+The dump contains the bootloader, stock partition table, both stock app slots,
+the AxeOS SPIFFS image **and the NVS settings** (pool, Wi-Fi), so restoring it
+returns the miner to exactly its previous state.
+
+## Flashing the combined firmware (USB, required once)
+
+```bash
+./tools/idf.sh set-target esp32s3     # once per checkout
+./tools/idf.sh build
+cd src/esp-miner/build
+esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 write_flash @flash_args
+```
+
+`flash_args` covers bootloader, partition table, `ota_data_initial`, the app, the
+AxeOS `www` image and both claw FAT images. **NVS is not touched**, so pool and
+Wi-Fi settings survive.
+
+App-only updates after that are fast:
+
+```bash
+esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 write_flash 0x20000 esp-miner.bin
+```
+
+## OTA updates (no cable)
+
+The stock endpoints still work because the partition layout keeps two app slots
+and the `www` label:
+
+```bash
+curl -X POST -H "Content-Type: application/octet-stream" \
+     --data-binary @build/esp-miner.bin http://<bitaxe-ip>/api/system/OTA
+
+curl -X POST -H "Content-Type: application/octet-stream" \
+     --data-binary @build/www.bin http://<bitaxe-ip>/api/system/OTAWWW
+```
+
+## Recovery
+
+| Symptom | Action |
+|---|---|
+| Boot loop / no Wi-Fi | USB flash only the app: `write_flash 0x20000 esp-miner.bin` |
+| Partition table damaged | `write_flash 0x8000 partition_table/partition-table.bin 0x11000 ota_data_initial.bin` |
+| Need the stock firmware back | restore the full dump: `write_flash 0x0 firmware/stock/bitaxe-gamma602-v2.12.2-full-16MB.bin` |
+| AxeOS UI missing/broken | OTA `www.bin` or USB `write_flash 0x820000 www.bin` |
+
+Restoring the full dump also reverts the partition layout to stock, which means
+the agent FAT partitions disappear — that is expected.
+
+## Console
+
+The Bitaxe exposes the ESP32-S3 USB-JTAG console as a secondary console. Panic
+backtraces appear there:
+
+```bash
+python -c "import serial,time;s=serial.Serial('/dev/ttyACM0',115200,timeout=1);\
+print(s.read(65536).decode('utf8','replace'))"
+```
+
+A PSRAM-stack task that touches flash fails with
+`assert failed: spi_flash_disable_interrupts_caches_and_other_cpu`; that is why
+the claw boot task and all agent tasks use internal stacks in this firmware.

@@ -1,0 +1,62 @@
+# Verification results (Bitaxe Gamma 602, 2026-11-25/26)
+
+## Device under test
+
+| Item | Value |
+|---|---|
+| Model | Bitaxe Gamma 602, BM1370, 1 ASIC, 4 domains |
+| Flash / PSRAM | 16 MB / 8 MB octal |
+| Pool | `eusolo.ckpool.org:3333`, suggested difficulty 1000 |
+| Settings | 525 MHz, 1150 mV, 40 W cap, auto fan, target 60 °C |
+
+## Baseline (stock v2.12.2, ESP-IDF 5.5.1)
+
+`data/baseline-2.12.2.json` — 5 min, `/api/system/info` every 5 s. The miner's
+own rolling averages are used, so no hour-long capture is required.
+
+| Metric | Value |
+|---|---|
+| hashrate (device 1 h / 10 m / 1 m) | 1071.1 / 1072.8 / 1073.6 GH/s |
+| error rate | 0.037 % (max 0.163 %) |
+| chip / VR temp | 59.98 °C mean, 60.4 °C max / 73 °C |
+| power | 18.32 W |
+| shares | 813 accepted/h, 0 rejected |
+| free internal RAM | 102 KB |
+
+## Integrated firmware (v2.14.2 + esp-claw, claw idle)
+
+`data/custom-idle.json` — same window/procedure, agent runtime up (17 skills,
+13 capability groups, 8 router rules, web UI on :8080).
+
+| Gate | Result | Detail |
+|---|---|---|
+| hashrate ≥ 99 % | **PASS** | 1069.0 GH/s = **99.81 %** of baseline (1 h rolling) |
+| error rate ≤ +0.5 pp | **PASS** | 0.020 % vs 0.037 % (−0.017 pp) |
+| peak temp ≤ +2 °C | **PASS** | 60.8 °C vs 60.4 °C (+0.4 °C) |
+| free internal RAM ≥ 20 KB | **PASS** | min 33.3 KB (steady) |
+| stability | **PASS** | 0 resets, 0 overheat samples, 0 failed polls |
+
+Other observations: power 18.37 W (baseline 18.32 W), fan 3838 rpm (baseline
+4117 rpm, i.e. cooler running), 806 accepted shares/h (baseline 813, within
+noise), 1 stale share right after the reboot that preceded the window.
+
+## Boot behaviour
+
+* Flash of the new layout boots into `ota_0`, NVS preserved (pool + Wi-Fi kept),
+  ASIC init and stratum connect unchanged.
+* First attempt crashed in a loop: `assert failed:
+  spi_flash_disable_interrupts_caches_and_other_cpu
+  (esp_task_stack_is_sane_cache_disabled())` — the claw boot task had a PSRAM
+  stack and mounted FAT/NVS. Fixed by giving the boot task an internal stack and
+  forcing agent tasks to internal stacks.
+* After the fix: `claw_boot: esp-claw ready`, 88 hardware resources registered,
+  memory + skills + event router up, root agent ready.
+* Claw start is deferred until the first accepted share, so ASIC self-test and
+  the thermal ramp are never contended.
+
+## Not yet verified
+
+* LLM-driven chat (needs an OpenAI-compatible endpoint + key entered in the claw
+  web UI; the agent boots with `token=missing`).
+* Telegram round-trip (needs a bot token).
+* OTA round-trip on the new layout, long soak (24 h).
