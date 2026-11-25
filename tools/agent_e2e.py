@@ -117,6 +117,7 @@ def send_text(host: str, session: str, text: str) -> str:
 
 
 def wait_reply(host: str, session: str, since: float, timeout_s: float = 180.0) -> str:
+    """Latest assistant message in the session (the session is fresh per turn)."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         try:
@@ -124,13 +125,10 @@ def wait_reply(host: str, session: str, since: float, timeout_s: float = 180.0) 
         except (urllib.error.URLError, OSError):
             time.sleep(2)
             continue
-        for msg in payload.get("messages", []):
-            role = msg.get("role")
-            text = msg.get("text") or ""
-            ts = msg.get("timestamp") or msg.get("ts") or 0
-            if role == "assistant" and text and (isinstance(ts, (int, float)) and ts / 1000 >= since or True):
-                if text.strip():
-                    return text
+        replies = [m.get("text") or "" for m in payload.get("messages", [])
+                   if m.get("role") == "assistant" and (m.get("text") or "").strip()]
+        if replies:
+            return replies[-1]
         time.sleep(2)
     raise SystemExit("no assistant reply arrived")
 
