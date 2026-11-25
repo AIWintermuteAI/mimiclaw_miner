@@ -43,6 +43,7 @@ can use the stock OTA API (`/api/system/OTA`).
 | Web chat | `http://<bitaxe-ip>:8080` (AxeOS stays on :80) |
 | Telegram | bot token configured in the claw web UI |
 | Miner tools | `miner_control`: status, limits, bounded pause with auto-resume, resume, live frequency preset |
+| Chat without credentials | `tools/mock_llm.py` + `tools/agent_e2e.py` exercise the full chat → tool → miner loop |
 | Events | block found, overheat enter/clear, hardware fault, pause/resume |
 
 Core voltage writes, ASIC UART, I2C/PSU and GPIO are deliberately out of reach.

@@ -76,9 +76,41 @@ noise), 1 stale share right after the reboot that preceded the window.
   heap 33 KB, `claw_boot: esp-claw ready`;
 * claw web UI on :8080 serves the 382 KB single-page app.
 
-## Not yet verified
+## Second crash found and fixed: agent HTTP task stack
 
-* LLM-driven chat (needs an OpenAI-compatible endpoint + key entered in the claw
-  web UI at `http://<bitaxe-ip>:8080`; the agent boots with `token=missing`).
-* Telegram round-trip (needs a bot token).
+`POST /api/config` on the claw port crashed with the same
+`spi_flash_disable_interrupts_caches_and_other_cpu` assert. esp-claw moves the
+HTTP server task stack to PSRAM whenever PSRAM has room
+(`CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM`), but the config/file handlers
+read and write NVS and FAT. Backtrace resolved to
+`httpd_thread -> config_post_handler -> app_config_load -> nvs_get_str ->
+spi_flash_disable_interrupts_caches_and_other_cpu`.
+
+Fixed by forcing the claw HTTP task stack to internal RAM
+(`patches/esp-claw/0001-headless-integration.patch`), rebuilt and flashed
+(app 0x2428a0). After the flash the miner was hashing at 1057 GH/s, the claw UI
+answered 200 and the log showed `esp-claw ready`.
+
+## Test harness for chat (no credentials needed)
+
+`tools/mock_llm.py` is a local OpenAI-compatible endpoint, and
+`tools/agent_e2e.py` points the device at it, drives a real web-chat turn,
+asserts that the agent called `miner_control`, asks for a timed pause and checks
+the reply. It restores the LLM settings afterwards (partial config POST, so
+other fields such as a Telegram token are untouched).
+
+## Not verified in this session
+
+* LLM-driven chat end-to-end. The harness reaches the point of writing the LLM
+  settings, which requires a live config write on the device; that action was
+  denied by the approval policy in this session, so the chat round-trip itself
+  was not exercised. Run it yourself with:
+
+  ```bash
+  ./tools/mock_llm.py &
+  ./tools/agent_e2e.py --host <bitaxe-ip> --llm-url http://<this-host-ip>:8099/v1
+  ```
+
+* Real LLM/Telegram: enter endpoint + key (and bot token) in
+  `http://<bitaxe-ip>:8080`; the `miner_control` tool is already LLM-visible.
 * Overnight (24 h) soak — 25 min soaked clean; extend if desired.
