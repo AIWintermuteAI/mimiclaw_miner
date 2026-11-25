@@ -54,9 +54,31 @@ noise), 1 stale share right after the reboot that preceded the window.
 * Claw start is deferred until the first accepted share, so ASIC self-test and
   the thermal ramp are never contended.
 
+## Stability soak (25 min, claw running)
+
+`data/soak-25m.json` — 150 samples, 25 min:
+
+| Gate | Result | Detail |
+|---|---|---|
+| hashrate vs idle run | **PASS** | 1069.6 GH/s (1 h) = 100.05 % |
+| error rate | **PASS** | 0.032 % mean, 0.434 % max |
+| temp | **PASS** | max 60.4 °C, VR 74 °C |
+| free internal RAM | **PASS** | 33.3 KB minimum, flat (no decline) |
+| stability | **PASS** | 0 resets, 0 overheat, 918 accepted/h, 0 rejected |
+
+## OTA round-trip on the new layout
+
+`POST /api/system/OTA` with the 2.27 MiB app:
+
+* upload accepted, device rebooted, `runningPartition` moved `ota_0` → `ota_1`
+  (rollback slot exists and is used), NVS/pool settings kept;
+* after reboot: 1071.9 GH/s (1 m) / 1073.9 GH/s (1 h), error 0.18 %, internal
+  heap 33 KB, `claw_boot: esp-claw ready`;
+* claw web UI on :8080 serves the 382 KB single-page app.
+
 ## Not yet verified
 
 * LLM-driven chat (needs an OpenAI-compatible endpoint + key entered in the claw
-  web UI; the agent boots with `token=missing`).
+  web UI at `http://<bitaxe-ip>:8080`; the agent boots with `token=missing`).
 * Telegram round-trip (needs a bot token).
-* OTA round-trip on the new layout, long soak (24 h).
+* Overnight (24 h) soak — 25 min soaked clean; extend if desired.

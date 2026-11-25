@@ -45,12 +45,24 @@ def logs(host: str) -> str:
 
 
 def check_claw_ui(host: str) -> tuple[bool, str]:
+    url = f"http://{host}:{CLAW_PORT}/"
     try:
-        status, body = get(f"http://{host}:{CLAW_PORT}/")
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            status = resp.status
+            body = resp.read()
+            encoding = resp.headers.get("Content-Encoding", "")
     except (urllib.error.URLError, OSError) as exc:
         return False, f"claw UI unreachable on :{CLAW_PORT}: {exc}"
+
+    # The bundled frontend ships as a gzipped single page.
+    if encoding == "gzip" or body[:2] == b"\x1f\x8b":
+        import gzip
+        try:
+            body = gzip.decompress(body)
+        except OSError:
+            pass
     has_html = b"<html" in body.lower() or b"<!doctype" in body.lower()
-    return status == 200 and has_html, f"HTTP {status}, {len(body)} bytes, html={has_html}"
+    return status == 200 and has_html, f"HTTP {status}, {len(body)} bytes decoded, html={has_html}"
 
 
 def main() -> int:
