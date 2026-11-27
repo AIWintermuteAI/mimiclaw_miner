@@ -77,3 +77,36 @@ print(s.read(65536).decode('utf8','replace'))"
 A PSRAM-stack task that touches flash fails with
 `assert failed: spi_flash_disable_interrupts_caches_and_other_cpu`; that is why
 the claw boot task and all agent tasks use internal stacks in this firmware.
+
+## Troubleshooting: "HTTP 404: Not Found" in chat
+
+The LLM base URL must be the **API root**, not the chat endpoint — esp-claw
+appends `/chat/completions` (OpenAI-compatible) or `/messages` (Anthropic-style)
+itself. Pasting the full endpoint produces a doubled path and a 404:
+
+| Wrong | Right |
+|---|---|
+| `https://openrouter.ai/api/v1/chat/completions` | `https://openrouter.ai/api/v1` |
+| `https://api.deepseek.com/chat/completions` | `https://api.deepseek.com/v1` |
+
+Check what the device actually stores:
+
+```bash
+curl -s 'http://<bitaxe-ip>:8080/api/config?groups=llm' | \
+  python3 -c "import json,sys; d=json.load(sys.stdin); print(d['llm_base_url'], d['llm_model'])"
+```
+
+Fix it without touching the API key (partial write):
+
+```bash
+curl -X POST -H 'Content-Type: application/json' \
+     -d '{"llm_base_url":"https://openrouter.ai/api/v1"}' \
+     http://<bitaxe-ip>:8080/api/config
+```
+
+Then restart the device (`POST /api/system/restart` or the UI button) so the
+agent picks up the new endpoint.
+
+OpenRouter specifics: use backend type **OpenAI compatible**, model id from
+`https://openrouter.ai/api/v1/models` (for example `openrouter/free`), auth type
+`bearer`, and `max_tokens_field` = `max_completion_tokens`.
