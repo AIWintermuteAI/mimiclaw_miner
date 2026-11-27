@@ -29,11 +29,15 @@ esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 write_flash @flash_args
 AxeOS `www` image and both claw FAT images. **NVS is not touched**, so pool and
 Wi-Fi settings survive.
 
-App-only updates after that are fast:
+App-only updates after that are fast — **write both OTA slots**, otherwise an
+image left in the other slot keeps running after a reboot or OTA switch:
 
 ```bash
-esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 write_flash 0x20000 esp-miner.bin
+esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 \
+    write_flash 0x20000 esp-miner.bin 0x420000 esp-miner.bin
 ```
+
+Check which slot is live with `curl http://<bitaxe-ip>/api/system/info | grep runningPartition`.
 
 ## OTA updates (no cable)
 

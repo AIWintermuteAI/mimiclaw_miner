@@ -1,5 +1,5 @@
 diff --git a/application/edge_agent/components/http_server/http_server_core.c b/application/edge_agent/components/http_server/http_server_core.c
-index e29da35..8c6fe39 100644
+index e29da35..c1ab524 100644
 --- a/application/edge_agent/components/http_server/http_server_core.c
 +++ b/application/edge_agent/components/http_server/http_server_core.c
 @@ -72,20 +72,17 @@ esp_err_t http_server_start(void)
@@ -10,7 +10,8 @@ index e29da35..8c6fe39 100644
 +    config.server_port = CONFIG_CLAW_HTTP_SERVER_PORT;
      config.ctrl_port = HTTP_SERVER_CTRL_PORT;
      config.max_uri_handlers = 48;
-     config.stack_size = 8192;
+-    config.stack_size = 8192;
++    config.stack_size = CONFIG_CLAW_HTTP_STACK_SIZE;
      config.max_open_sockets = 12;
      config.lru_purge_enable = true;
  

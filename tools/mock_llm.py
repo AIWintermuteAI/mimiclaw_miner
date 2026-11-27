@@ -49,7 +49,7 @@ def tool_result(messages):
 def pick_call(text: str) -> dict:
     lowered = text.lower()
     if "pause" in lowered:
-        return {"action": "pause", "duration_s": 10}
+        return {"action": "pause", "duration_s": 20}
     if "resume" in lowered:
         return {"action": "resume"}
     if "frequency" in lowered or "mhz" in lowered:
@@ -94,9 +94,6 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"error": "invalid json"}, 400)
             return
 
-        with LOG_PATH.open("a") as fh:
-            fh.write(json.dumps(body) + "\n")
-
         messages = body.get("messages", [])
         result = tool_result(messages)
 
@@ -111,20 +108,26 @@ class Handler(BaseHTTPRequestHandler):
                     "function": {"name": "miner_control", "arguments": json.dumps(args)},
                 }],
             }
-            self._send(completion(message, "tool_calls"))
-            return
-
-        hashrate = result.get("hashrate_1m_ghs") or result.get("hashrate_1h_ghs")
-        temp = result.get("chip_temp_c")
-        if result.get("error"):
-            text = f"The miner tool returned an error: {result['error']}"
-        elif result.get("paused") is not None and hashrate:
-            text = f"Mining is {'paused' if result['paused'] else 'running'} at {hashrate:.1f} GH/s."
-        elif hashrate:
-            text = f"Your miner is hashing at {hashrate:.1f} GH/s with a chip temperature of {temp:.1f} C."
+            payload = completion(message, "tool_calls")
         else:
-            text = "The miner tool answered: " + json.dumps(result)[:200]
-        self._send(completion({"role": "assistant", "content": text}, "stop"))
+            hashrate = result.get("hashrate_1m_ghs") or result.get("hashrate_1h_ghs")
+            temp = result.get("chip_temp_c")
+            if result.get("error"):
+                text = f"The miner tool returned an error: {result['error']}"
+            elif result.get("auto_resume_in_s"):
+                text = f"Mining paused for {result['auto_resume_in_s']} s; it resumes automatically."
+            elif result.get("paused") is not None and hashrate:
+                text = f"Mining is {'paused' if result['paused'] else 'running'} at {hashrate:.1f} GH/s."
+            elif hashrate:
+                text = (f"Your miner is hashing at {hashrate:.1f} GH/s "
+                        f"with a chip temperature of {temp:.1f} C.")
+            else:
+                text = "The miner tool answered: " + json.dumps(result)[:200]
+            payload = completion({"role": "assistant", "content": text}, "stop")
+
+        with LOG_PATH.open("a") as fh:
+            fh.write(json.dumps({"request": body, "response": payload}) + "\n")
+        self._send(payload)
 
     def log_message(self, fmt, *args):  # keep the console quiet
         return

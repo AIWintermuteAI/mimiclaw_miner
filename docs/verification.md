@@ -99,6 +99,60 @@ asserts that the agent called `miner_control`, asks for a timed pause and checks
 the reply. It restores the LLM settings afterwards (partial config POST, so
 other fields such as a Telegram token are untouched).
 
+## Third and fourth crash: the claw web UI `#llm` page
+
+Reported by the device owner: opening `http://<bitaxe>:8080/#llm` rebooted the
+device. Reproduced — the page issues `GET /api/config?groups=llm`.
+
+1. `GET` crashed with the PSRAM-stack SPI-flash assert (same class as before):
+   esp-claw moved its HTTP task stack to PSRAM whenever PSRAM had room, but the
+   config handler reads NVS. Fixed by pinning the claw HTTP task stack to
+   internal RAM.
+2. That fix exposed a second fault: the 8 KB HTTP stack **overflowed** on a
+   config save (`***ERROR*** A stack overflow in task httpd has been detected`),
+   because the LLM backend reconfiguration runs inside that task. The stack is
+   now `CONFIG_CLAW_HTTP_STACK_SIZE` (default 16 KB).
+3. The larger stack then pushed internal RAM far enough that esp-claw's console
+   REPL (`esp_console_new_repl_uart`) failed and `ESP_ERROR_CHECK` aborted the
+   agent boot. The claw CLI is now disabled — the miner owns UART0, and the
+   agent is driven over HTTP/IM.
+
+Note for flashing: after an OTA the device may run from `ota_1`, so a USB update
+has to write **both** app slots (`0x20000` and `0x420000`) or the old image keeps
+running.
+
+### Chat round-trip verified (credential-free harness)
+
+Run against a local mock OpenAI endpoint:
+
+```
+$ ./tools/agent_e2e.py --host 192.168.0.189 --llm-url http://192.168.0.115:8099/v1
+1. pointing the device at the mock LLM
+2. asking the agent for miner status
+   reply          : Mining is running at 1070.7 GH/s.
+   tool calls     : ['miner_control']
+3. asking the agent to pause mining for 20s
+   reply          : Mining paused for 20 s; it resumes automatically.
+   tool calls     : [('miner_control', '{"action": "status"}'),
+                     ('miner_control', '{"action": "pause", "duration_s": 20}')]
+   device paused  : True
+PASS: agent -> cap_miner -> reply round-trip works
+```
+
+Device log for the same run:
+
+```
+I claw_core: tool_call request=1 name=miner_control args={"action": "status"}
+I claw_core: tool_result request=1 name=miner_control err=ESP_OK output={"paused":false,...}
+I claw_core: tool_call request=2 name=miner_control args={"action": "pause", "duration_s": 20}
+I claw_core: tool_result request=2 name=miner_control err=ESP_OK output={"auto_resume_in_s":20,"ok":true}
+I cap_miner: auto-resuming mining after timed pause
+I claw_event_router: processing event=... type=miner_resumed source=cap_miner
+```
+
+So the agent reads live miner telemetry and drives real, bounded miner actions;
+the timed pause auto-resumes and publishes an event.
+
 ## Not verified in this session
 
 * LLM-driven chat end-to-end. The harness reaches the point of writing the LLM

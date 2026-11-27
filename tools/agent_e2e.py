@@ -79,13 +79,15 @@ def configure_llm(host: str, base_url: str) -> None:
 
 
 def clear_llm(host: str) -> None:
-    claw(host, "/api/config", "POST", {
+    status, _ = claw(host, "/api/config", "POST", {
         "llm_api_key": "",
         "llm_backend_type": "",
         "llm_model": "",
         "llm_base_url": "",
-        "llm_supports_tools": "",
+        "llm_supports_tools": "0",
     })
+    if status >= 300:
+        raise SystemExit(f"config clear failed: HTTP {status}")
 
 
 def restart(host: str) -> None:
@@ -116,24 +118,42 @@ def send_text(host: str, session: str, text: str) -> str:
     return message_id
 
 
-def wait_reply(host: str, session: str, since: float, timeout_s: float = 180.0) -> str:
-    """Latest assistant message in the session (the session is fresh per turn)."""
+def assistant_replies(host: str, session: str) -> list[str]:
+    """Assistant messages currently stored for the session."""
+    try:
+        _, payload = claw(host, f"/api/webim/sessions/{session}/messages?limit=40")
+    except (urllib.error.URLError, OSError):
+        return []
+    return [m.get("text") or "" for m in payload.get("messages", [])
+            if m.get("role") == "assistant" and (m.get("text") or "").strip()]
+
+
+def wait_reply(host: str, session: str, after_count: int, timeout_s: float = 180.0) -> str:
+    """Wait for a new assistant message beyond `after_count`."""
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        try:
-            _, payload = claw(host, f"/api/webim/sessions/{session}/messages?limit=30")
-        except (urllib.error.URLError, OSError):
-            time.sleep(2)
-            continue
-        replies = [m.get("text") or "" for m in payload.get("messages", [])
-                   if m.get("role") == "assistant" and (m.get("text") or "").strip()]
-        if replies:
+        replies = assistant_replies(host, session)
+        if len(replies) > after_count:
             return replies[-1]
         time.sleep(2)
     raise SystemExit("no assistant reply arrived")
 
 
+def wait_paused(host: str, timeout_s: float = 25.0) -> bool:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        try:
+            _, info = request(f"http://{host}/api/system/info", timeout=5)
+            if info.get("miningPaused"):
+                return True
+        except (urllib.error.URLError, OSError, json.JSONDecodeError):
+            pass
+        time.sleep(1)
+    return False
+
+
 def read_mock_log(path: str) -> list[dict]:
+    """Each entry is {"request": ..., "response": [...]} once the turn completed."""
     out = []
     try:
         with open(path) as fh:
@@ -144,6 +164,31 @@ def read_mock_log(path: str) -> list[dict]:
     except FileNotFoundError:
         pass
     return out
+
+
+def issued_tool_calls(entries: list[dict]) -> list[tuple[str, str]]:
+    """(tool name, arguments) actually returned by the model, not history."""
+    calls = []
+    for entry in entries:
+        payload = entry.get("response")
+        payloads = payload if isinstance(payload, list) else [payload]
+        for resp in payloads:
+            if not isinstance(resp, dict):
+                continue
+            for choice in resp.get("choices", []):
+                for call in (choice.get("message", {}).get("tool_calls") or []):
+                    fn = call.get("function", {})
+                    calls.append((fn.get("name", ""), fn.get("arguments", "")))
+    return calls
+
+
+def ask(args, prompt: str, session: str | None = None) -> tuple[str, list[tuple[str, str]]]:
+    """Send one prompt in a fresh session and return (reply, tool calls issued)."""
+    session = session or create_session(args.host)
+    start = len(read_mock_log(args.mock_log))
+    send_text(args.host, session, prompt)
+    reply = wait_reply(args.host, session, 0)
+    return reply, issued_tool_calls(read_mock_log(args.mock_log)[start:])
 
 
 def main() -> int:
@@ -161,45 +206,31 @@ def main() -> int:
     restart(args.host)
 
     print("2. asking the agent for miner status")
-    before = time.time()
-    session = create_session(args.host)
-    start_count = len(read_mock_log(args.mock_log))
-    send_text(args.host, session, "What is my hashrate and chip temperature?")
-    reply = wait_reply(args.host, session, before)
-
-    requests = read_mock_log(args.mock_log)[start_count:]
-    tool_names = [
-        call.get("function", {}).get("name")
-        for req in requests
-        for msg in req.get("messages", [])
-        if msg.get("role") == "assistant"
-        for call in (msg.get("tool_calls") or [])
-    ]
+    reply, calls = ask(args, "What is my hashrate and chip temperature?")
     print(f"   reply          : {reply}")
-    print(f"   tool calls     : {tool_names}")
-    if "miner_control" not in tool_names:
+    print(f"   tool calls     : {[name for name, _ in calls]}")
+    if not any(name == "miner_control" for name, _ in calls):
         raise SystemExit("FAIL: agent never called the miner capability")
     if not re.search(r"\d", reply):
         raise SystemExit("FAIL: reply carries no numeric miner data")
 
-    print("3. asking the agent to pause mining for 10s")
-    start_count = len(read_mock_log(args.mock_log))
-    send_text(args.host, session, "Please pause mining for 10 seconds.")
-    reply2 = wait_reply(args.host, session, time.time())
-    args_seen = []
-    for req in read_mock_log(args.mock_log)[start_count:]:
-        for msg in req.get("messages", []):
-            if msg.get("role") == "assistant":
-                for call in (msg.get("tool_calls") or []):
-                    args_seen.append(call.get("function", {}).get("arguments"))
+    print("3. asking the agent to pause mining for 20s")
+    session = create_session(args.host)
+    send_text(args.host, session, "Please pause mining for 20 seconds.")
+    paused = wait_paused(args.host)
+    reply2 = wait_reply(args.host, session, 0)
+    calls2 = issued_tool_calls(read_mock_log(args.mock_log)[
+        max(0, len(read_mock_log(args.mock_log)) - 6):])
     print(f"   reply          : {reply2}")
-    print(f"   want combined  : {args_seen[:3]}")
-    if not any(a and "pause" in a for a in args_seen):
+    print(f"   tool calls     : {[(n, a) for n, a in calls2 if n == 'miner_control']}")
+    if not any(n == "miner_control" and "pause" in a for n, a in calls2):
         raise SystemExit("FAIL: no pause tool call was issued")
+    if "pause" not in reply2.lower():
+        raise SystemExit(f"FAIL: reply does not confirm the pause: {reply2!r}")
 
-    _, info = request(f"http://{args.host}/api/system/info")
-    print(f"   device paused  : {info.get('miningPaused')} "
-          f"(1m hashrate {info.get('hashRate_1m', 0):.1f} GH/s)")
+    print(f"   device paused  : {paused}")
+    if not paused:
+        raise SystemExit("FAIL: the device never reported miningPaused")
 
     if not args.keep_config:
         print("4. clearing the mock LLM settings")
