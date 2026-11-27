@@ -8,10 +8,12 @@ mining telemetry and performing bounded, safety-clamped mining actions.
 Target device: **Bitaxe Gamma 602** — BM1370, 16 MB flash, 8 MB octal PSRAM,
 SSD1306, running at ~1071 GH/s (525 MHz / 1150 mV).
 
-Verified on hardware: **1069–1072 GH/s with the agent running (99.8–100 % of
-the stock baseline)**, error rate 0.02–0.03 %, peak chip temperature +0.4 °C,
-33 KB free internal RAM, no resets over a 25 min soak, OTA round-trip working
-(`ota_0` → `ota_1`). See [docs/verification.md](docs/verification.md).
+Verified on hardware: **1072.8 GH/s with the agent running = 100.15 % of the
+stock baseline**, error rate 0.017 %, peak chip temperature +0.0 °C, 28 KB free
+internal RAM, no resets over a 25 min soak, OTA round-trip working
+(`ota_0` → `ota_1`), and a full chat round-trip: the agent read live telemetry
+(`miner_control` → 1070.7 GH/s) and executed a 20 s pause that auto-resumed.
+See [docs/verification.md](docs/verification.md).
 
 ## Layout
 

@@ -153,6 +153,22 @@ I claw_event_router: processing event=... type=miner_resumed source=cap_miner
 So the agent reads live miner telemetry and drives real, bounded miner actions;
 the timed pause auto-resumes and publishes an event.
 
+## Post-fix re-measurement (final firmware)
+
+`data/custom-idle-2.json` — 6 min after a 4 min warm-up, agent running, final
+build (claw HTTP stack 16 KB internal, claw CLI off):
+
+| Gate | Result | Detail |
+|---|---|---|
+| hashrate ≥ 99 % | **PASS** | 1072.8 GH/s (1 h) vs 1071.1 = **100.15 %** |
+| error rate | **PASS** | 0.017 % mean, 0.407 % max |
+| peak temp | **PASS** | 60.4 °C, VR 74 °C (+0.0 °C) |
+| free internal RAM | **PASS** | min 28 KB |
+| stability | **PASS** | 0 resets, 0 overheat, 931 accepted/h, 0 rejected |
+
+(The 1057 GH/s seen right after an earlier flash was a 30 s post-boot reading,
+before the fan ramp and the 1 m average settled.)
+
 ## Not verified in this session
 
 * LLM-driven chat end-to-end. The harness reaches the point of writing the LLM
