@@ -77,7 +77,8 @@ git am ../../patches/esp-miner/*.patch
 cd ../esp-claw && git apply ../../patches/esp-claw/*.patch
 ```
 
-Pins and rationale: [VERSIONS.md](VERSIONS.md).
+Both series are verified to apply to fresh upstream clones at the pinned
+versions. Pins and rationale: [VERSIONS.md](VERSIONS.md).
 
 The first flash must be over USB (the partition table changes). Later updates can
 use the stock OTA API. `docs/flashing.md` also covers recovery from a
