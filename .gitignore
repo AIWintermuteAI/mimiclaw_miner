@@ -12,3 +12,6 @@
 .venv/
 __pycache__/
 *.pyc
+
+# Patch series are deliverables and must be tracked
+!/patches/**/*.patch

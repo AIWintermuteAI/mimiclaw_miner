@@ -1,0 +1,987 @@
+From 886445a67dff0c05c7d51cd382f44e0d4be91ca2 Mon Sep 17 00:00:00 2001
+From: AIWintremuteAI <dmitrywat@gmail.com>
+Date: Wed, 25 Nov 2026 22:23:33 +0100
+Subject: [PATCH 1/5] feat(claw): add miner bridge and cap_miner capability
+
+The agent runtime must never touch ASIC, power or UART code, so mining state
+and controls are published through a single seam:
+
+- components/miner_bridge: ops table (status, pause, live frequency preset)
+- main/miner_facade.c: implementation over GLOBAL_STATE and NVS
+- components/cap_miner: claw capability 'miner_control' with status/limits/
+  pause (bounded, auto-resume)/resume/set_frequency, plus transition events
+  (block found, overheat, hardware fault, pause) on the event router
+
+Core voltage stays read-only for the agent; frequency changes are restricted
+to the ASIC's declared presets and refused during self test.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ components/cap_miner/CMakeLists.txt           |  15 +
+ components/cap_miner/include/cap_miner.h      |  22 +
+ components/cap_miner/src/cap_miner.c          | 507 ++++++++++++++++++
+ components/miner_bridge/CMakeLists.txt        |   8 +
+ .../miner_bridge/include/miner_bridge.h       |  80 +++
+ components/miner_bridge/miner_bridge.c        |  33 ++
+ main/CMakeLists.txt                           |   3 +
+ main/main.c                                   |   6 +
+ main/miner_facade.c                           | 158 ++++++
+ main/miner_facade.h                           |  32 ++
+ 10 files changed, 864 insertions(+)
+ create mode 100644 components/cap_miner/CMakeLists.txt
+ create mode 100644 components/cap_miner/include/cap_miner.h
+ create mode 100644 components/cap_miner/src/cap_miner.c
+ create mode 100644 components/miner_bridge/CMakeLists.txt
+ create mode 100644 components/miner_bridge/include/miner_bridge.h
+ create mode 100644 components/miner_bridge/miner_bridge.c
+ create mode 100644 main/miner_facade.c
+ create mode 100644 main/miner_facade.h
+
+diff --git a/components/cap_miner/CMakeLists.txt b/components/cap_miner/CMakeLists.txt
+new file mode 100644
+index 0000000..4ea4a30
+--- /dev/null
++++ b/components/cap_miner/CMakeLists.txt
+@@ -0,0 +1,15 @@
++idf_component_register(
++    SRCS
++        "src/cap_miner.c"
++    INCLUDE_DIRS
++        "include"
++    REQUIRES
++        app_claw
++        claw_cap
++        claw_event_router
++        claw_task
++        miner_bridge
++    PRIV_REQUIRES
++        esp_timer
++        json
++)
+diff --git a/components/cap_miner/include/cap_miner.h b/components/cap_miner/include/cap_miner.h
+new file mode 100644
+index 0000000..2760d54
+--- /dev/null
++++ b/components/cap_miner/include/cap_miner.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "app_claw.h"
++#include "app_storage_paths.h"
++#include "esp_err.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Register the miner capability group with claw_cap.
++ *
++ * Matches app_capability_register_fn so it can be supplied through
++ * app_capabilities_register_external_group().
++ */
++esp_err_t cap_miner_register(const app_claw_config_t *config,
++                             const app_claw_storage_paths_t *paths);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/components/cap_miner/src/cap_miner.c b/components/cap_miner/src/cap_miner.c
+new file mode 100644
+index 0000000..dca4965
+--- /dev/null
++++ b/components/cap_miner/src/cap_miner.c
+@@ -0,0 +1,507 @@
++/*
++ * cap_miner: exposes the Bitaxe mining subsystem to the agent without letting
++ * it touch ASIC, power or UART code. All access goes through miner_bridge.
++ */
++#include "cap_miner.h"
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "cJSON.h"
++#include "claw_cap.h"
++#include "claw_event_router.h"
++#include "claw_task.h"
++#include "esp_log.h"
++#include "esp_timer.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/semphr.h"
++#include "miner_bridge.h"
++
++static const char *TAG = "cap_miner";
++
++#define CAP_MINER_GROUP_ID "cap_miner"
++#define CAP_MINER_MONITOR_TASK "cap_miner_mon"
++#define CAP_MINER_MONITOR_INTERVAL_MS 10000
++#define CAP_MINER_PAUSE_DEFAULT_S 600
++#define CAP_MINER_PAUSE_MIN_S 5
++#define CAP_MINER_PAUSE_MAX_S 3600
++
++typedef struct {
++    SemaphoreHandle_t lock;
++    int64_t resume_at_ms;
++    bool prev_block_found;
++    bool prev_overheat;
++    bool prev_hardware_fault;
++    bool prev_paused;
++    bool primed;
++} cap_miner_state_t;
++
++static cap_miner_state_t s_state;
++
++static int64_t now_ms(void)
++{
++    return esp_timer_get_time() / 1000;
++}
++
++static const miner_bridge_ops_t *miner_ops(void)
++{
++    const miner_bridge_ops_t *ops = miner_bridge_ops();
++    return miner_bridge_ready() ? ops : NULL;
++}
++
++static void status_to_json(const miner_status_t *s, cJSON *root)
++{
++    cJSON_AddBoolToObject(root, "paused", s->paused);
++    cJSON_AddBoolToObject(root, "overheat", s->overheat);
++    cJSON_AddBoolToObject(root, "hardware_fault", s->hardware_fault);
++    cJSON_AddBoolToObject(root, "self_test", s->self_test_active);
++    cJSON_AddBoolToObject(root, "wifi_connected", s->wifi_connected);
++    cJSON_AddBoolToObject(root, "using_fallback_pool", s->using_fallback_pool);
++    cJSON_AddBoolToObject(root, "block_found", s->block_found);
++
++    cJSON_AddNumberToObject(root, "hashrate_now_ghs", s->hashrate_now);
++    cJSON_AddNumberToObject(root, "hashrate_1m_ghs", s->hashrate_1m);
++    cJSON_AddNumberToObject(root, "hashrate_10m_ghs", s->hashrate_10m);
++    cJSON_AddNumberToObject(root, "hashrate_1h_ghs", s->hashrate_1h);
++    cJSON_AddNumberToObject(root, "expected_hashrate_ghs", s->expected_hashrate);
++    cJSON_AddNumberToObject(root, "error_percent", s->error_percentage);
++
++    cJSON_AddNumberToObject(root, "shares_accepted", (double)s->shares_accepted);
++    cJSON_AddNumberToObject(root, "shares_rejected", (double)s->shares_rejected);
++    cJSON_AddNumberToObject(root, "best_diff", (double)s->best_diff);
++    cJSON_AddNumberToObject(root, "best_session_diff", (double)s->best_session_diff);
++
++    cJSON_AddNumberToObject(root, "chip_temp_c", s->chip_temp_c);
++    cJSON_AddNumberToObject(root, "vr_temp_c", s->vr_temp_c);
++    cJSON_AddNumberToObject(root, "input_voltage_v", s->input_voltage_v);
++    cJSON_AddNumberToObject(root, "power_w", s->power_w);
++    cJSON_AddNumberToObject(root, "frequency_mhz", s->frequency_mhz);
++    cJSON_AddNumberToObject(root, "frequency_actual_mhz", s->frequency_actual_mhz);
++    cJSON_AddNumberToObject(root, "core_voltage_mv", s->core_voltage_mv);
++    cJSON_AddNumberToObject(root, "core_voltage_actual_mv", s->core_voltage_actual_mv);
++    cJSON_AddNumberToObject(root, "fan_rpm", s->fan_rpm);
++    cJSON_AddNumberToObject(root, "fan_percent", s->fan_percent);
++    cJSON_AddNumberToObject(root, "uptime_s", s->uptime_s);
++
++    cJSON_AddStringToObject(root, "pool", s->pool_url);
++    cJSON_AddStringToObject(root, "wifi_ssid", s->wifi_ssid);
++    cJSON_AddStringToObject(root, "ip", s->ip);
++    cJSON_AddStringToObject(root, "firmware", s->version);
++    cJSON_AddStringToObject(root, "asic", s->asic_model);
++    cJSON_AddStringToObject(root, "device_model", s->device_model);
++}
++
++static esp_err_t respond(cJSON *root, bool ok, char *output, size_t output_size)
++{
++    esp_err_t err = ESP_OK;
++
++    cJSON_AddBoolToObject(root, "ok", ok);
++    char *json = cJSON_PrintUnformatted(root);
++    if (!json) {
++        err = ESP_ERR_NO_MEM;
++    } else {
++        snprintf(output, output_size, "%s", json);
++        cJSON_free(json);
++    }
++    cJSON_Delete(root);
++    return err;
++}
++
++static esp_err_t fail(const char *message, char *output, size_t output_size)
++{
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        return ESP_ERR_NO_MEM;
++    }
++    cJSON_AddStringToObject(root, "error", message);
++    return respond(root, false, output, output_size);
++}
++
++static esp_err_t handle_status(char *output, size_t output_size)
++{
++    const miner_bridge_ops_t *ops = miner_ops();
++    miner_status_t status = {0};
++
++    if (!ops) {
++        return fail("miner bridge is not installed", output, output_size);
++    }
++    esp_err_t err = ops->get_status(&status);
++    if (err != ESP_OK) {
++        return fail("miner status unavailable", output, output_size);
++    }
++
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        return ESP_ERR_NO_MEM;
++    }
++    status_to_json(&status, root);
++    if (s_state.lock) {
++        xSemaphoreTake(s_state.lock, portMAX_DELAY);
++        if (s_state.resume_at_ms) {
++            cJSON_AddNumberToObject(root, "auto_resume_in_s",
++                                    (double)(s_state.resume_at_ms - now_ms()) / 1000.0);
++        }
++        xSemaphoreGive(s_state.lock);
++    }
++    return respond(root, true, output, output_size);
++}
++
++static esp_err_t handle_limits(char *output, size_t output_size)
++{
++    const miner_bridge_ops_t *ops = miner_ops();
++    if (!ops) {
++        return fail("miner bridge is not installed", output, output_size);
++    }
++
++    float freqs[MINER_BRIDGE_MAX_OPTIONS] = {0};
++    uint16_t volts[MINER_BRIDGE_MAX_OPTIONS] = {0};
++    size_t freq_count = ops->get_frequency_options ? ops->get_frequency_options(freqs, MINER_BRIDGE_MAX_OPTIONS) : 0;
++    size_t volt_count = ops->get_voltage_options ? ops->get_voltage_options(volts, MINER_BRIDGE_MAX_OPTIONS) : 0;
++
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        return ESP_ERR_NO_MEM;
++    }
++    cJSON *freq_json = cJSON_AddArrayToObject(root, "frequency_options_mhz");
++    for (size_t i = 0; i < freq_count; i++) {
++        cJSON_AddItemToArray(freq_json, cJSON_CreateNumber(freqs[i]));
++    }
++    cJSON *volt_json = cJSON_AddArrayToObject(root, "voltage_options_mv_readonly");
++    for (size_t i = 0; i < volt_count; i++) {
++        cJSON_AddItemToArray(volt_json, cJSON_CreateNumber(volts[i]));
++    }
++    cJSON_AddStringToObject(root, "note",
++                            "Frequency can be changed live within frequency_options_mhz. "
++                            "Core voltage is read-only here: change it in AxeOS settings, which "
++                            "requires a restart and is not exposed to the agent for safety.");
++    return respond(root, true, output, output_size);
++}
++
++static void schedule_auto_resume(int seconds)
++{
++    if (!s_state.lock) {
++        return;
++    }
++    xSemaphoreTake(s_state.lock, portMAX_DELAY);
++    s_state.resume_at_ms = now_ms() + (int64_t)seconds * 1000;
++    xSemaphoreGive(s_state.lock);
++}
++
++static void clear_auto_resume(void)
++{
++    if (!s_state.lock) {
++        return;
++    }
++    xSemaphoreTake(s_state.lock, portMAX_DELAY);
++    s_state.resume_at_ms = 0;
++    xSemaphoreGive(s_state.lock);
++}
++
++static esp_err_t handle_pause(const cJSON *input, char *output, size_t output_size)
++{
++    const miner_bridge_ops_t *ops = miner_ops();
++    if (!ops) {
++        return fail("miner bridge is not installed", output, output_size);
++    }
++
++    int seconds = CAP_MINER_PAUSE_DEFAULT_S;
++    const cJSON *duration = cJSON_GetObjectItemCaseSensitive(input, "duration_s");
++    if (cJSON_IsNumber(duration)) {
++        seconds = duration->valueint;
++    }
++    if (seconds < CAP_MINER_PAUSE_MIN_S || seconds > CAP_MINER_PAUSE_MAX_S) {
++        char msg[96];
++        snprintf(msg, sizeof(msg), "duration_s must be between %d and %d",
++                 CAP_MINER_PAUSE_MIN_S, CAP_MINER_PAUSE_MAX_S);
++        return fail(msg, output, output_size);
++    }
++
++    esp_err_t err = ops->set_paused(true);
++    if (err != ESP_OK) {
++        return fail("failed to pause mining", output, output_size);
++    }
++    schedule_auto_resume(seconds);
++
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        return ESP_ERR_NO_MEM;
++    }
++    cJSON_AddNumberToObject(root, "auto_resume_in_s", seconds);
++    return respond(root, true, output, output_size);
++}
++
++static esp_err_t handle_resume(char *output, size_t output_size)
++{
++    const miner_bridge_ops_t *ops = miner_ops();
++    if (!ops) {
++        return fail("miner bridge is not installed", output, output_size);
++    }
++
++    esp_err_t err = ops->set_paused(false);
++    if (err != ESP_OK) {
++        return fail("failed to resume mining", output, output_size);
++    }
++    clear_auto_resume();
++
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        return ESP_ERR_NO_MEM;
++    }
++    return respond(root, true, output, output_size);
++}
++
++static esp_err_t handle_set_frequency(const cJSON *input, char *output, size_t output_size)
++{
++    const miner_bridge_ops_t *ops = miner_ops();
++    if (!ops) {
++        return fail("miner bridge is not installed", output, output_size);
++    }
++
++    const cJSON *mhz_item = cJSON_GetObjectItemCaseSensitive(input, "mhz");
++    if (!cJSON_IsNumber(mhz_item)) {
++        return fail("mhz is required", output, output_size);
++    }
++    float mhz = (float)mhz_item->valuedouble;
++
++    miner_status_t status = {0};
++    if (ops->get_status(&status) == ESP_OK) {
++        if (status.self_test_active) {
++            return fail("refusing to change frequency during the ASIC self test", output, output_size);
++        }
++        if (status.hardware_fault) {
++            return fail("refusing to change frequency while a hardware fault is latched", output, output_size);
++        }
++    }
++
++    float options[MINER_BRIDGE_MAX_OPTIONS] = {0};
++    size_t count = ops->get_frequency_options ? ops->get_frequency_options(options, MINER_BRIDGE_MAX_OPTIONS) : 0;
++    bool allowed = false;
++    for (size_t i = 0; i < count; i++) {
++        if (options[i] > 0 && mhz > options[i] - 0.5f && mhz < options[i] + 0.5f) {
++            mhz = options[i];
++            allowed = true;
++            break;
++        }
++    }
++    if (!allowed) {
++        cJSON *root = cJSON_CreateObject();
++        if (!root) {
++            return ESP_ERR_NO_MEM;
++        }
++        cJSON_AddStringToObject(root, "error", "frequency is not one of the supported presets");
++        cJSON *list = cJSON_AddArrayToObject(root, "allowed_mhz");
++        for (size_t i = 0; i < count; i++) {
++            cJSON_AddItemToArray(list, cJSON_CreateNumber(options[i]));
++        }
++        return respond(root, false, output, output_size);
++    }
++
++    esp_err_t err = ops->set_frequency_mhz(mhz);
++    if (err != ESP_OK) {
++        return fail("failed to apply frequency", output, output_size);
++    }
++
++    cJSON *root = cJSON_CreateObject();
++    if (!root) {
++        return ESP_ERR_NO_MEM;
++    }
++    cJSON_AddNumberToObject(root, "applied_mhz", mhz);
++    cJSON_AddStringToObject(root, "note", "power management reprograms the ASIC within a few seconds");
++    return respond(root, true, output, output_size);
++}
++
++static esp_err_t cap_miner_execute(const char *input_json,
++                                   const claw_cap_call_context_t *ctx,
++                                   char *output,
++                                   size_t output_size)
++{
++    (void)ctx;
++
++    cJSON *input = input_json && input_json[0] ? cJSON_Parse(input_json) : cJSON_CreateObject();
++    if (!cJSON_IsObject(input)) {
++        cJSON_Delete(input);
++        return fail("input must be a JSON object", output, output_size);
++    }
++
++    const char *action = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(input, "action"));
++    esp_err_t err;
++
++    if (!action || strcmp(action, "status") == 0) {
++        err = handle_status(output, output_size);
++    } else if (strcmp(action, "limits") == 0) {
++        err = handle_limits(output, output_size);
++    } else if (strcmp(action, "pause") == 0) {
++        err = handle_pause(input, output, output_size);
++    } else if (strcmp(action, "resume") == 0) {
++        err = handle_resume(output, output_size);
++    } else if (strcmp(action, "set_frequency") == 0) {
++        err = handle_set_frequency(input, output, output_size);
++    } else {
++        err = fail("unknown action", output, output_size);
++    }
++
++    cJSON_Delete(input);
++    return err;
++}
++
++static void publish_event(const char *event_type, const char *key, const miner_status_t *status)
++{
++    char payload[256];
++    snprintf(payload, sizeof(payload),
++             "{\"hashrate_1m_ghs\":%.1f,\"chip_temp_c\":%.1f,\"vr_temp_c\":%.1f,"
++             "\"shares_accepted\":%llu,\"shares_rejected\":%llu,\"paused\":%s,\"overheat\":%s}",
++             status->hashrate_1m, status->chip_temp_c, status->vr_temp_c,
++             (unsigned long long)status->shares_accepted,
++             (unsigned long long)status->shares_rejected,
++             status->paused ? "true" : "false",
++             status->overheat ? "true" : "false");
++
++    esp_err_t err = claw_event_router_publish_trigger(CAP_MINER_GROUP_ID, event_type, key, payload);
++    if (err != ESP_OK) {
++        ESP_LOGD(TAG, "event %s not published: %s", event_type, esp_err_to_name(err));
++    }
++}
++
++static void cap_miner_monitor(void *arg)
++{
++    (void)arg;
++    const miner_bridge_ops_t *ops = miner_ops();
++
++    while (true) {
++        vTaskDelay(pdMS_TO_TICKS(CAP_MINER_MONITOR_INTERVAL_MS));
++        if (!ops) {
++            ops = miner_ops();
++            continue;
++        }
++
++        miner_status_t status = {0};
++        if (ops->get_status(&status) != ESP_OK) {
++            continue;
++        }
++
++        if (s_state.resume_at_ms) {
++            int64_t resume_at = 0;
++            xSemaphoreTake(s_state.lock, portMAX_DELAY);
++            resume_at = s_state.resume_at_ms;
++            xSemaphoreGive(s_state.lock);
++            if (resume_at && now_ms() >= resume_at) {
++                ESP_LOGI(TAG, "auto-resuming mining after timed pause");
++                if (ops->set_paused(false) == ESP_OK) {
++                    clear_auto_resume();
++                    status.paused = false;
++                }
++            }
++        }
++
++        if (!s_state.primed) {
++            s_state.prev_block_found = status.block_found;
++            s_state.prev_overheat = status.overheat;
++            s_state.prev_hardware_fault = status.hardware_fault;
++            s_state.prev_paused = status.paused;
++            s_state.primed = true;
++            continue;
++        }
++
++        if (status.block_found != s_state.prev_block_found) {
++            publish_event("miner_block_found", "block", &status);
++            s_state.prev_block_found = status.block_found;
++        }
++        if (status.overheat != s_state.prev_overheat) {
++            publish_event(status.overheat ? "miner_overheat_enter" : "miner_overheat_clear", "overheat", &status);
++            s_state.prev_overheat = status.overheat;
++        }
++        if (status.hardware_fault != s_state.prev_hardware_fault) {
++            publish_event("miner_hardware_fault", "fault", &status);
++            s_state.prev_hardware_fault = status.hardware_fault;
++        }
++        if (status.paused != s_state.prev_paused) {
++            publish_event(status.paused ? "miner_paused" : "miner_resumed", "pause", &status);
++            s_state.prev_paused = status.paused;
++        }
++    }
++}
++
++static esp_err_t cap_miner_group_start(void);
++
++static const claw_cap_descriptor_t s_miner_descriptors[] = {
++    {
++        .id = "miner_control",
++        .name = "miner_control",
++        .family = "miner",
++        .description = "Inspect and control the Bitaxe miner this agent runs on. "
++                       "Action 'status' returns live hashrate, temperatures, power, shares and settings. "
++                       "'limits' lists the supported frequency presets. 'pause' stops hashing for a bounded "
++                       "time (duration_s, 5..3600, default 600) and auto-resumes. 'resume' restarts hashing "
++                       "immediately. 'set_frequency' changes the ASIC frequency live, but only to a supported "
++                       "preset. Core voltage is intentionally not writable. "
++                       "**Never fabricate miner readings; always call 'status' first.**",
++        .kind = CLAW_CAP_KIND_CALLABLE,
++        .cap_flags = CLAW_CAP_FLAG_CALLABLE_BY_LLM,
++        .input_schema_json =
++        "{\"type\":\"object\",\"properties\":{"
++        "\"action\":{\"type\":\"string\",\"enum\":[\"status\",\"limits\",\"pause\",\"resume\",\"set_frequency\"],"
++        "\"description\":\"Operation to perform. Defaults to status.\"},"
++        "\"duration_s\":{\"type\":\"integer\",\"minimum\":5,\"maximum\":3600,"
++        "\"description\":\"Pause length for action=pause.\"},"
++        "\"mhz\":{\"type\":\"number\",\"description\":\"Target frequency for action=set_frequency; must be a supported preset.\"}},"
++        "\"required\":[]}",
++        .execute = cap_miner_execute,
++    },
++};
++
++static const claw_cap_group_t s_miner_group = {
++    .group_id = CAP_MINER_GROUP_ID,
++    .plugin_name = "cap_miner",
++    .version = "1.0.0",
++    .descriptors = s_miner_descriptors,
++    .descriptor_count = sizeof(s_miner_descriptors) / sizeof(s_miner_descriptors[0]),
++    .group_start = cap_miner_group_start,
++    .group_stop = NULL,
++};
++
++static esp_err_t cap_miner_group_start(void)
++{
++    if (!s_state.lock) {
++        s_state.lock = xSemaphoreCreateMutex();
++        if (!s_state.lock) {
++            return ESP_ERR_NO_MEM;
++        }
++    }
++
++    static bool monitor_started;
++    if (monitor_started) {
++        return ESP_OK;
++    }
++
++    claw_task_config_t cfg = {
++        .name = CAP_MINER_MONITOR_TASK,
++        .stack_size = 4096,
++        .priority = 2,
++        .core_id = 0,
++        .stack_policy = CLAW_TASK_STACK_PREFER_PSRAM,
++    };
++    if (claw_task_create(&cfg, cap_miner_monitor, NULL, NULL) != pdPASS) {
++        return ESP_ERR_NO_MEM;
++    }
++    monitor_started = true;
++    return ESP_OK;
++}
++
++esp_err_t cap_miner_register(const app_claw_config_t *config,
++                             const app_claw_storage_paths_t *paths)
++{
++    (void)config;
++    (void)paths;
++
++    if (claw_cap_group_exists(CAP_MINER_GROUP_ID)) {
++        return ESP_OK;
++    }
++
++    esp_err_t err = claw_cap_register_group(&s_miner_group);
++    if (err != ESP_OK) {
++        ESP_LOGE(TAG, "register group failed: %s", esp_err_to_name(err));
++    }
++    return err;
++}
+diff --git a/components/miner_bridge/CMakeLists.txt b/components/miner_bridge/CMakeLists.txt
+new file mode 100644
+index 0000000..82036f1
+--- /dev/null
++++ b/components/miner_bridge/CMakeLists.txt
+@@ -0,0 +1,8 @@
++idf_component_register(
++    SRCS
++        "miner_bridge.c"
++    INCLUDE_DIRS
++        "include"
++    PRIV_REQUIRES
++        log
++)
+diff --git a/components/miner_bridge/include/miner_bridge.h b/components/miner_bridge/include/miner_bridge.h
+new file mode 100644
+index 0000000..b33301a
+--- /dev/null
++++ b/components/miner_bridge/include/miner_bridge.h
+@@ -0,0 +1,80 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++#include "esp_err.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define MINER_BRIDGE_STR_LEN 64
++#define MINER_BRIDGE_MAX_OPTIONS 16
++
++typedef struct {
++    bool available;
++    bool paused;
++    bool overheat;
++    bool self_test_active;
++    bool hardware_fault;
++    bool wifi_connected;
++    bool using_fallback_pool;
++    bool block_found;
++
++    double hashrate_now;
++    double hashrate_1m;
++    double hashrate_10m;
++    double hashrate_1h;
++    double expected_hashrate;
++    double error_percentage;
++
++    uint64_t shares_accepted;
++    uint64_t shares_rejected;
++    uint64_t best_diff;
++    uint64_t best_session_diff;
++
++    float chip_temp_c;
++    float vr_temp_c;
++    float input_voltage_v;
++    float power_w;
++    float frequency_mhz;
++    float frequency_actual_mhz;
++    uint16_t core_voltage_mv;
++    uint16_t core_voltage_actual_mv;
++    uint16_t fan_rpm;
++    float fan_percent;
++
++    uint32_t uptime_s;
++
++    char pool_url[MINER_BRIDGE_STR_LEN];
++    char wifi_ssid[MINER_BRIDGE_STR_LEN];
++    char ip[MINER_BRIDGE_STR_LEN];
++    char version[MINER_BRIDGE_STR_LEN];
++    char asic_model[MINER_BRIDGE_STR_LEN];
++    char device_model[MINER_BRIDGE_STR_LEN];
++} miner_status_t;
++
++typedef struct {
++    esp_err_t (*get_status)(miner_status_t *out);
++    esp_err_t (*set_paused)(bool paused);
++    esp_err_t (*set_frequency_mhz)(float mhz);
++    size_t (*get_frequency_options)(float *out, size_t max);
++    size_t (*get_voltage_options)(uint16_t *out, size_t max);
++} miner_bridge_ops_t;
++
++/**
++ * @brief Install the mining-side implementation of the bridge.
++ *
++ * Called once by the host application before the agent runtime starts. The
++ * agent never links against the mining code directly; this is the only seam.
++ */
++esp_err_t miner_bridge_install(const miner_bridge_ops_t *ops);
++
++bool miner_bridge_ready(void);
++const miner_bridge_ops_t *miner_bridge_ops(void);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/components/miner_bridge/miner_bridge.c b/components/miner_bridge/miner_bridge.c
+new file mode 100644
+index 0000000..705355e
+--- /dev/null
++++ b/components/miner_bridge/miner_bridge.c
+@@ -0,0 +1,33 @@
++#include "miner_bridge.h"
++
++#include <stdbool.h>
++
++#include "esp_log.h"
++
++static const char *TAG = "miner_bridge";
++
++static const miner_bridge_ops_t *s_ops;
++
++esp_err_t miner_bridge_install(const miner_bridge_ops_t *ops)
++{
++    if (!ops || !ops->get_status || !ops->set_paused || !ops->set_frequency_mhz) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    if (s_ops) {
++        return ESP_ERR_INVALID_STATE;
++    }
++
++    s_ops = ops;
++    ESP_LOGI(TAG, "miner bridge installed by host application");
++    return ESP_OK;
++}
++
++bool miner_bridge_ready(void)
++{
++    return s_ops != NULL;
++}
++
++const miner_bridge_ops_t *miner_bridge_ops(void)
++{
++    return s_ops;
++}
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 89af2ed..423b8df 100755
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -20,6 +20,7 @@ SRCS
+     "./bap/bap_subscription.c"
+     "device_config.c"
+     "task_monitor.c"
++    "miner_facade.c"
+     "./http_server/http_server.c"
+     "./http_server/websocket.c"
+     "./http_server/websocket_log.c"
+@@ -86,6 +87,8 @@ PRIV_REQUIRES
+     "tcp_transport"
+     "stratum_v2"
+     "esp_mm"
++    "miner_bridge"
++    "cap_miner"
+ 
+ EMBED_FILES "http_server/recovery_page.html"
+ )
+diff --git a/main/main.c b/main/main.c
+index 354b2af..c2d4c57 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -25,6 +25,7 @@
+ #include "filesystem.h"
+ #include "input.h"
+ #include "log_buffer.h"
++#include "miner_facade.h"
+ 
+ static GlobalState GLOBAL_STATE;
+ 
+@@ -88,6 +89,11 @@ void app_main(void)
+         return;
+     }
+ 
++    // Publish mining state/controls to the agent runtime (esp-claw) before it starts.
++    if (miner_facade_init(&GLOBAL_STATE) != ESP_OK) {
++        ESP_LOGE(TAG, "Failed to install miner bridge");
++    }
++
+     if (self_test_init(&GLOBAL_STATE) != ESP_OK) {
+         ESP_LOGE(TAG, "Failed to init self test");
+         return;
+diff --git a/main/miner_facade.c b/main/miner_facade.c
+new file mode 100644
+index 0000000..4d277a1
+--- /dev/null
++++ b/main/miner_facade.c
+@@ -0,0 +1,158 @@
++#include "miner_facade.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#include "cap_miner.h"
++#include "esp_timer.h"
++#include "miner_bridge.h"
++#include "nvs_config.h"
++
++static GlobalState *s_state;
++
++static void copy_str(char *dst, size_t dst_len, const char *src)
++{
++    if (!src) {
++        if (dst_len) {
++            dst[0] = '\0';
++        }
++        return;
++    }
++    snprintf(dst, dst_len, "%s", src);
++}
++
++static esp_err_t facade_get_status(miner_status_t *out)
++{
++    if (!s_state || !out) {
++        return ESP_ERR_INVALID_ARG;
++    }
++
++    SystemModule *sys = &s_state->SYSTEM_MODULE;
++    PowerManagementModule *pm = &s_state->POWER_MANAGEMENT_MODULE;
++    const AsicConfig *asic = &s_state->DEVICE_CONFIG.family.asic;
++
++    memset(out, 0, sizeof(*out));
++    out->available = true;
++    out->paused = sys->mining_paused;
++    out->overheat = sys->overheat_mode;
++    out->self_test_active = s_state->SELF_TEST_MODULE.is_active;
++    out->hardware_fault = sys->hardware_fault;
++    out->wifi_connected = sys->is_connected;
++    out->using_fallback_pool = sys->is_using_fallback;
++    out->block_found = sys->block_found != 0;
++
++    out->hashrate_now = sys->current_hashrate;
++    out->hashrate_1m = sys->hashrate_1m;
++    out->hashrate_10m = sys->hashrate_10m;
++    out->hashrate_1h = sys->hashrate_1h;
++    out->expected_hashrate = pm->expected_hashrate;
++    out->error_percentage = sys->error_percentage;
++
++    out->shares_accepted = sys->shares_accepted;
++    out->shares_rejected = sys->shares_rejected;
++    out->best_diff = sys->best_nonce_diff;
++    out->best_session_diff = sys->best_session_nonce_diff;
++
++    out->chip_temp_c = pm->chip_temp_avg;
++    out->vr_temp_c = pm->vr_temp;
++    out->input_voltage_v = pm->voltage;
++    out->power_w = pm->power;
++    out->frequency_mhz = pm->frequency_value;
++    out->frequency_actual_mhz = pm->actual_frequency;
++    out->core_voltage_mv = (uint16_t)nvs_config_get_u16(NVS_CONFIG_ASIC_VOLTAGE);
++    out->core_voltage_actual_mv = (uint16_t)pm->core_voltage;
++    out->fan_rpm = pm->fan_rpm;
++    out->fan_percent = pm->fan_perc;
++
++    out->uptime_s = (uint32_t)(esp_timer_get_time() / 1000000);
++
++    copy_str(out->pool_url, sizeof(out->pool_url), sys->pool_url);
++    copy_str(out->wifi_ssid, sizeof(out->wifi_ssid), sys->ssid);
++    copy_str(out->ip, sizeof(out->ip), sys->ip_addr_str);
++    copy_str(out->version, sizeof(out->version), sys->version);
++    copy_str(out->asic_model, sizeof(out->asic_model), asic->name);
++    copy_str(out->device_model, sizeof(out->device_model), s_state->DEVICE_CONFIG.family.name);
++    return ESP_OK;
++}
++
++static esp_err_t facade_set_paused(bool paused)
++{
++    if (!s_state) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    if (s_state->SYSTEM_MODULE.is_firmware_update) {
++        return ESP_ERR_INVALID_STATE;
++    }
++    s_state->SYSTEM_MODULE.mining_paused = paused;
++    return ESP_OK;
++}
++
++static esp_err_t facade_set_frequency_mhz(float mhz)
++{
++    if (!s_state) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    nvs_config_set_float(NVS_CONFIG_ASIC_FREQUENCY, mhz);
++    return ESP_OK;
++}
++
++static size_t facade_get_frequency_options(float *out, size_t max)
++{
++    if (!s_state || !out) {
++        return 0;
++    }
++    const uint16_t *options = s_state->DEVICE_CONFIG.family.asic.frequency_options;
++    size_t count = 0;
++    while (options && options[count] != 0) {
++        count++;
++    }
++    if (count > max) {
++        count = max;
++    }
++    for (size_t i = 0; i < count; i++) {
++        out[i] = (float)options[i];
++    }
++    return count;
++}
++
++static size_t facade_get_voltage_options(uint16_t *out, size_t max)
++{
++    if (!s_state || !out) {
++        return 0;
++    }
++    const uint16_t *options = s_state->DEVICE_CONFIG.family.asic.voltage_options;
++    size_t count = 0;
++    while (options && options[count] != 0) {
++        count++;
++    }
++    if (count > max) {
++        count = max;
++    }
++    memcpy(out, options, count * sizeof(*out));
++    return count;
++}
++
++static const miner_bridge_ops_t s_facade_ops = {
++    .get_status = facade_get_status,
++    .set_paused = facade_set_paused,
++    .set_frequency_mhz = facade_set_frequency_mhz,
++    .get_frequency_options = facade_get_frequency_options,
++    .get_voltage_options = facade_get_voltage_options,
++};
++
++esp_err_t miner_facade_init(GlobalState *state)
++{
++    if (!state) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    s_state = state;
++    return miner_bridge_install(&s_facade_ops);
++}
++
++const app_capability_external_group_t miner_facade_capability_group = {
++    .group_id = "cap_miner",
++    .display_name = "Miner",
++    .llm_visible_by_default = true,
++    .prepare = NULL,
++    .reg = cap_miner_register,
++};
+diff --git a/main/miner_facade.h b/main/miner_facade.h
+new file mode 100644
+index 0000000..73884aa
+--- /dev/null
++++ b/main/miner_facade.h
+@@ -0,0 +1,32 @@
++#pragma once
++
++#include <stdbool.h>
++
++#include "app_capabilities.h"
++#include "cap_miner.h"
++#include "claw_cap.h"
++#include "esp_err.h"
++#include "global_state.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Publish the mining subsystem as the agent's hardware seam.
++ *
++ * Must be called once, after device_config_init() has populated device presets
++ * and before app_claw_start().
++ */
++esp_err_t miner_facade_init(GlobalState *state);
++
++/**
++ * @brief app_claw external capability group descriptor for cap_miner.
++ *
++ * Pass to app_capabilities_register_external_group() before app_claw_start().
++ */
++extern const app_capability_external_group_t miner_facade_capability_group;
++
++#ifdef __cplusplus
++}
++#endif

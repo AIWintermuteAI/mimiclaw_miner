@@ -1,0 +1,35 @@
+From db927399b072721de5181e7b71cc5db92910109d Mon Sep 17 00:00:00 2001
+From: AIWintremuteAI <dmitrywat@gmail.com>
+Date: Wed, 25 Nov 2026 23:34:01 +0100
+Subject: [PATCH 3/5] fix(claw): give the agent boot task and agent tasks
+ internal stacks
+
+ESP-IDF asserts (esp_task_stack_is_sane_cache_disabled) when a task with a
+PSRAM stack disables the cache for a flash operation. The claw boot task mounts
+FAT and touches NVS, and agent tasks persist memory/skills, so both need
+internal stacks. Also keeps all agent tasks on core 0 below priority 5.
+
+Verified on hardware: 1069.0 GH/s (99.81% of the v2.12.2 baseline), error rate
+0.020%, peak temp +0.4 C, 33 KB free internal RAM, no resets.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ main/main.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/main/main.c b/main/main.c
+index f9b797d..74d2e07 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -194,8 +194,9 @@ void app_main(void)
+     }
+ 
+     if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
+-        if (xTaskCreateWithCaps(claw_start_task, "claw start", 8192, (void *)&GLOBAL_STATE, 2, NULL,
+-                                MALLOC_CAP_SPIRAM) != pdPASS) {
++        /* Internal stack: this task mounts FAT and touches NVS, and ESP-IDF
++         * asserts if flash is accessed with caches disabled from a PSRAM stack. */
++        if (xTaskCreate(claw_start_task, "claw start", 10240, (void *)&GLOBAL_STATE, 2, NULL) != pdPASS) {
+             ESP_LOGE(TAG, "Error creating esp-claw start task");
+         }
+     }

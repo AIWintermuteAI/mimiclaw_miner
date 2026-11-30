@@ -1,0 +1,11 @@
+mimiclaw_miner is distributed under the GNU General Public License v3.0.
+
+It consists of modifications to ESP-Miner (GPL-3.0) and esp-claw (Apache-2.0):
+
+  * patches/esp-miner/*    -> GPL-3.0 (derivative of bitaxeorg/ESP-Miner)
+  * patches/esp-claw/*     -> Apache-2.0 (derivative of espressif/esp-claw)
+  * docs/, tools/, README  -> GPL-3.0
+
+The full GPL-3.0 text is available at https://www.gnu.org/licenses/gpl-3.0.txt
+and in the upstream ESP-Miner repository (LICENSE) that these patches apply to.
+The Apache-2.0 text is in the upstream esp-claw repository (LICENSE).

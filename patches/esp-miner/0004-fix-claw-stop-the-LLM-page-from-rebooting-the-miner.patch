@@ -1,0 +1,62 @@
+From 61945cd344f0eea21bada475e291dd1ec2ab6eba Mon Sep 17 00:00:00 2001
+From: AIWintremuteAI <dmitrywat@gmail.com>
+Date: Fri, 27 Nov 2026 22:04:19 +0100
+Subject: [PATCH 4/5] fix(claw): stop the LLM page from rebooting the miner
+
+Two crashes behind the reboot when the claw web UI opened #llm:
+
+- GET/POST /api/config crashed with the PSRAM-stack flash assert because
+  esp-claw moved its HTTP task stack to PSRAM while config handlers read and
+  write NVS. The stack now always comes from internal RAM.
+- With an internal stack the 8 KB one overflowed on a config save (LLM backend
+  reconfiguration runs in that task), so the stack is now Kconfig-tunable
+  (CLAW_HTTP_STACK_SIZE, default 16 KB).
+
+Also: the claw console REPL is disabled - the miner owns UART0 and, at 16 KB of
+internal stack, the REPL install failed and aborted the agent boot. cap_miner's
+tool description is trimmed under the 256 byte cap so its safety line survives.
+
+Verified on hardware: GET /api/config?groups=llm and POST /api/config both 200,
+device stays up, cap_miner answers status and a 20 s pause (device reported
+miningPaused, auto-resumed, miner_resumed event published).
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ components/cap_miner/src/cap_miner.c | 8 +-------
+ sdkconfig.defaults                   | 4 ++++
+ 2 files changed, 5 insertions(+), 7 deletions(-)
+
+diff --git a/components/cap_miner/src/cap_miner.c b/components/cap_miner/src/cap_miner.c
+index 6f8cdb3..6656888 100644
+--- a/components/cap_miner/src/cap_miner.c
++++ b/components/cap_miner/src/cap_miner.c
+@@ -430,13 +430,7 @@ static const claw_cap_descriptor_t s_miner_descriptors[] = {
+         .id = "miner_control",
+         .name = "miner_control",
+         .family = "miner",
+-        .description = "Inspect and control the Bitaxe miner this agent runs on. "
+-                       "Action 'status' returns live hashrate, temperatures, power, shares and settings. "
+-                       "'limits' lists the supported frequency presets. 'pause' stops hashing for a bounded "
+-                       "time (duration_s, 5..3600, default 600) and auto-resumes. 'resume' restarts hashing "
+-                       "immediately. 'set_frequency' changes the ASIC frequency live, but only to a supported "
+-                       "preset. Core voltage is intentionally not writable. "
+-                       "**Never fabricate miner readings; always call 'status' first.**",
++        .description = "Bitaxe miner control: status (hashrate, temps, power, shares), limits (frequency presets), pause (bounded, auto-resumes), resume, set_frequency (preset only). Always call status first; never invent readings.",
+         .kind = CLAW_CAP_KIND_CALLABLE,
+         .cap_flags = CLAW_CAP_FLAG_CALLABLE_BY_LLM,
+         .input_schema_json =
+diff --git a/sdkconfig.defaults b/sdkconfig.defaults
+index 5cad51f..f5f3dc4 100644
+--- a/sdkconfig.defaults
++++ b/sdkconfig.defaults
+@@ -72,6 +72,10 @@ CONFIG_APP_CLAW_CAP_IM_TG=y
+ # CONFIG_APP_CLAW_CAP_MCP_SERVER is not set
+ # CONFIG_APP_CLAW_CAP_WEB_SEARCH is not set
+ CONFIG_APP_CLAW_SYSTEM_UI_ENABLE=n
++
++# The miner owns the console UART. The agent is driven over its HTTP/IM
++# interfaces, and its REPL both competes for UART0 and costs internal RAM.
++# CONFIG_APP_CLAW_ENABLE_CLI is not set
+ # CONFIG_APP_CLAW_AUDIO_HUB is not set
+ # CONFIG_APP_CLAW_CAP_BOARDS is not set
+ 

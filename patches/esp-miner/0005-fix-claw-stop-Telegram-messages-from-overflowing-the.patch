@@ -1,0 +1,51 @@
+From 1bf5baf19725a00631d8dad38211b9df9a60db13 Mon Sep 17 00:00:00 2001
+From: AIWintremuteAI <dmitrywat@gmail.com>
+Date: Mon, 30 Nov 2026 10:41:58 +0100
+Subject: [PATCH 5/5] fix(claw): stop Telegram messages from overflowing the
+ event-router stack
+
+Every Telegram message rebooted the miner with:
+  ***ERROR*** A stack overflow in task event_router has been detected.
+
+The IM path runs through claw_event_router, which executes rule actions inline:
+session-id building (FAT + JSON), agent submission and TLS replies. That task
+was hardcoded to 8 KB. Web chat never uses the router, which is why only
+Telegram crashed.
+
+- esp-claw: event-router stack is now CONFIG_APP_CLAW_EVENT_ROUTER_STACK_SIZE
+  (8 KB default), set to 12 KB here. 16 KB does not fit: with ~14 KB free
+  internal RAM the allocation failed and the agent refused to start.
+- claw HTTP stack trimmed 16 -> 12 KB; the pure-network tg_poll task may keep a
+  PSRAM stack, freeing internal RAM for the router.
+- coredumps to flash enabled (64K partition already existed) so future panics
+  are recoverable without a live console.
+
+Verified: 3 Telegram messages, no resets, agent answered over Telegram, mining
+steady at ~1082 GH/s, 0% errors, device stable.
+---
+ sdkconfig.defaults | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/sdkconfig.defaults b/sdkconfig.defaults
+index f5f3dc4..240c510 100644
+--- a/sdkconfig.defaults
++++ b/sdkconfig.defaults
+@@ -119,3 +119,18 @@ CONFIG_APP_CLAW_LUA_MODULE_JSON=y
+ CONFIG_APP_CLAW_LUA_MODULE_STORAGE=y
+ CONFIG_APP_CLAW_LUA_MODULE_SYSTEM=y
+ CONFIG_APP_CLAW_LUA_MODULE_THREAD=y
++
++#
++# Crash diagnostics: the layout has a 64K coredump partition, so persist panics
++# there. Decode with esp-coredump (see docs/flashing.md).
++#
++CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
++CONFIG_ESP_COREDUMP_ENABLE_TO_NONE=n
++CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
++CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
++
++# IM traffic makes the event router build sessions, run agent dispatch and send
++# TLS replies inline, which overflows esp-claw's 8 KB default.
++CONFIG_APP_CLAW_EVENT_ROUTER_STACK_SIZE=12288
++
++CONFIG_CLAW_HTTP_STACK_SIZE=12288

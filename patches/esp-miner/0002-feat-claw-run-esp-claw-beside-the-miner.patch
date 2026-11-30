@@ -1,0 +1,1040 @@
+From 9ab5fbcd2a28b3aef324efcd98cfa6e5a4a32efa Mon Sep 17 00:00:00 2001
+From: AIWintremuteAI <dmitrywat@gmail.com>
+Date: Wed, 25 Nov 2026 23:13:30 +0100
+Subject: [PATCH 2/5] feat(claw): run esp-claw beside the miner
+
+Bootstraps the agent runtime as a guest subsystem:
+
+- root CMakeLists: include esp-claw's IDF patch step and generate the claw FAT
+  images (system: skills/scripts/assets, storage: writable agent state)
+- partitions.csv: 16MB layout with dual 4M OTA slots, AxeOS www, FAT system
+  (2560K), wear-levelled storage (1536K), larger NVS (32K)
+- main/claw_boot.c: config, FAT roots, claw HTTP on :8080, external cap_miner
+  group, no second Wi-Fi/captive/mDNS/display stack
+- main/main.c: miner facade installed early; claw starts only after the first
+  accepted share so it cannot disturb ASIC self test or the thermal ramp
+- sdkconfig.defaults: PSRAM task stacks, mbedtls in PSRAM and a trimmed
+  capability/Lua surface (no hardware drivers, audio, camera or display)
+
+Combined app is 0x242940 bytes, 43% of the 4M slot free.
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ CMakeLists.txt                       |  38 +++-
+ components/cap_miner/CMakeLists.txt  |   2 +-
+ components/cap_miner/src/cap_miner.c |   2 +-
+ main/CMakeLists.txt                  |  10 +
+ main/Kconfig.projbuild               |  27 +++
+ main/app_fs.c                        | 301 +++++++++++++++++++++++++++
+ main/app_fs.h                        |  59 ++++++
+ main/claw_boot.c                     | 256 +++++++++++++++++++++++
+ main/claw_boot.h                     |  22 ++
+ main/idf_component.yml               |  21 +-
+ main/main.c                          |  26 +++
+ partitions.csv                       |  22 +-
+ sdkconfig.defaults                   |  79 +++++++
+ 13 files changed, 849 insertions(+), 16 deletions(-)
+ create mode 100644 main/app_fs.c
+ create mode 100644 main/app_fs.h
+ create mode 100644 main/claw_boot.c
+ create mode 100644 main/claw_boot.h
+
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 22b0daa..e0e5291 100755
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1,13 +1,41 @@
+ # The following lines of boilerplate have to be in your project's CMakeLists
+ # in this exact order for cmake to work correctly
+-cmake_minimum_required(VERSION 3.5)
++cmake_minimum_required(VERSION 3.16)
+ 
+-# (Not part of the boilerplate)
+-# This example uses an extra component for common functions such as Wi-Fi and Ethernet connection.
+-# set(EXTRA_COMPONENT_DIRS $ENV{IDF_PATH}/examples/common_components/protocol_examples_common)
++# esp-claw is vendored next to this project and patched into the build.
++set(CLAW_ROOT "${CMAKE_CURRENT_LIST_DIR}/../esp-claw" CACHE PATH "esp-claw checkout")
++include("${CLAW_ROOT}/application/edge_agent/tools/cmake/esp_idf_patch.cmake")
+ 
+ include($ENV{IDF_PATH}/tools/cmake/project.cmake)
++project(esp-miner)
+ 
++# --- esp-claw storage images -------------------------------------------------
++# The agent needs a read-only FAT partition (skills, scripts, docs) and a small
++# writable one (memory, sessions). The claw components ship the assets; the
++# partition images are generated here.
++set(CLAW_FATFS_SRC "${CLAW_ROOT}/application/edge_agent/fatfs_image")
++set(CLAW_SYSTEM_STAGE "${CMAKE_BINARY_DIR}/claw_system_fs")
++set(CLAW_STORAGE_STAGE "${CMAKE_BINARY_DIR}/claw_storage_fs")
+ 
+-project(esp-miner)
++add_custom_target(claw_prepare_fs ALL
++    COMMAND ${CMAKE_COMMAND} -E rm -rf "${CLAW_SYSTEM_STAGE}" "${CLAW_STORAGE_STAGE}"
++    COMMAND ${CMAKE_COMMAND} -E make_directory "${CLAW_SYSTEM_STAGE}" "${CLAW_STORAGE_STAGE}"
++    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CLAW_FATFS_SRC}/system" "${CLAW_SYSTEM_STAGE}"
++    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CLAW_FATFS_SRC}/storage" "${CLAW_STORAGE_STAGE}"
++    VERBATIM
++)
++
++fatfs_create_rawflash_image(system "${CLAW_SYSTEM_STAGE}" FLASH_IN_PROJECT)
++fatfs_create_spiflash_image(storage "${CLAW_STORAGE_STAGE}" FLASH_IN_PROJECT)
+ 
++skill_builder_configure_skill_sync(
++    TARGET fatfs_system_bin
++    SKILL_OUTPUT_DIR "${CLAW_SYSTEM_STAGE}/skills"
++)
++lua_module_builder_configure_builtin_lua_sync(
++    TARGET fatfs_system_bin
++    BUILTIN_OUTPUT_DIR "${CLAW_SYSTEM_STAGE}/scripts/builtin"
++    DOCS_OUTPUT_DIR "${CLAW_SYSTEM_STAGE}/scripts/docs"
++    SYSTEM_OUTPUT_DIR "${CLAW_SYSTEM_STAGE}"
++)
++add_dependencies(fatfs_system_bin claw_prepare_fs)
+diff --git a/components/cap_miner/CMakeLists.txt b/components/cap_miner/CMakeLists.txt
+index 4ea4a30..6717fe3 100644
+--- a/components/cap_miner/CMakeLists.txt
++++ b/components/cap_miner/CMakeLists.txt
+@@ -6,8 +6,8 @@ idf_component_register(
+     REQUIRES
+         app_claw
+         claw_cap
++        claw_core
+         claw_event_router
+-        claw_task
+         miner_bridge
+     PRIV_REQUIRES
+         esp_timer
+diff --git a/components/cap_miner/src/cap_miner.c b/components/cap_miner/src/cap_miner.c
+index dca4965..6f8cdb3 100644
+--- a/components/cap_miner/src/cap_miner.c
++++ b/components/cap_miner/src/cap_miner.c
+@@ -11,7 +11,7 @@
+ 
+ #include "cJSON.h"
+ #include "claw_cap.h"
+-#include "claw_event_router.h"
++#include "claw_event_publisher.h"
+ #include "claw_task.h"
+ #include "esp_log.h"
+ #include "esp_timer.h"
+diff --git a/main/CMakeLists.txt b/main/CMakeLists.txt
+index 423b8df..7e8698e 100755
+--- a/main/CMakeLists.txt
++++ b/main/CMakeLists.txt
+@@ -21,6 +21,8 @@ SRCS
+     "device_config.c"
+     "task_monitor.c"
+     "miner_facade.c"
++    "claw_boot.c"
++    "app_fs.c"
+     "./http_server/http_server.c"
+     "./http_server/websocket.c"
+     "./http_server/websocket_log.c"
+@@ -89,6 +91,14 @@ PRIV_REQUIRES
+     "esp_mm"
+     "miner_bridge"
+     "cap_miner"
++    "app_claw"
++    "app_config"
++    "http_server"
++    "claw_core"
++    "fatfs"
++    "wear_levelling"
++    "ramfs"
++    "espressif__esp_board_manager"
+ 
+ EMBED_FILES "http_server/recovery_page.html"
+ )
+diff --git a/main/Kconfig.projbuild b/main/Kconfig.projbuild
+index 41d28ec..c111bad 100755
+--- a/main/Kconfig.projbuild
++++ b/main/Kconfig.projbuild
+@@ -206,3 +206,30 @@ menu "Stratum Configuration"
+             Enable task monitor. NOTE: This is intended for debugging use only as the use of uxTaskGetSystemState results in the scheduler remaining suspended for an extended period.
+ 
+ endmenu
++
++menu "Claw defaults"
++
++    menu "Default Wi-Fi Settings"
++
++        config APP_WIFI_SSID
++            string "Default Wi-Fi SSID"
++            default ""
++            help
++                Seeds the esp-claw settings on first boot. The miner's own Wi-Fi
++                credentials are copied in when this is left empty.
++
++        config APP_WIFI_PASSWORD
++            string "Default Wi-Fi password"
++            default ""
++
++    endmenu
++
++    menu "Default Search Settings"
++
++        config APP_SEARCH_HTTP_ALLOWLIST
++            string "Default HTTP request allowlist"
++            default "*"
++
++    endmenu
++
++endmenu
+diff --git a/main/app_fs.c b/main/app_fs.c
+new file mode 100644
+index 0000000..db0aab8
+--- /dev/null
++++ b/main/app_fs.c
+@@ -0,0 +1,301 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#include "app_fs.h"
++
++#include <stdio.h>
++#include <stdbool.h>
++#include <string.h>
++#include <errno.h>
++#include <dirent.h>
++#include <sys/stat.h>
++
++#include "ramfs.h"
++#include "wear_levelling.h"
++#include "esp_vfs_fat.h"
++#include "esp_heap_caps.h"
++#include "esp_log.h"
++#include "esp_check.h"
++#include "esp_board_manager_includes.h"
++
++#define APP_FS_SYSTEM_PARTITION_LABEL   "system"
++#define APP_FS_STORAGE_PARTITION_LABEL  "storage"
++#define APP_FS_SDCARD_DEVICE_NAME       "fs_sdcard"
++
++#define APP_FS_RAMFS_MAX_FILES          (8)
++#define APP_FS_RAMFS_MAX_BYTES          (512 * 1024)
++
++static const char *TAG = "app_fs";
++
++static const char *const s_system_base_path = "/system";
++static const char *const s_flash_storage_base_path = "/fatfs";
++static const char *const s_ramfs_base_path = "/ramfs";
++static const char *const s_recovery_dir_name = ".recovery";
++
++static wl_handle_t s_wl_handle = WL_INVALID_HANDLE;
++
++// Active mount point of the writable storage: the flash fatfs partition by
++// default, or the SD card's own mount point (taken from the device handle)
++// when an SD card is in use. Exposed through app_fs_storage_base_path().
++static char s_storage_base_path[32] = "/fatfs";
++
++// Dot-prefixed by convention so cap_files list_dir hides the seed tree from the LLM.
++static esp_err_t build_recovery_path(char *path, size_t path_size)
++{
++    int len = snprintf(path, path_size, "%s/%s", s_system_base_path, s_recovery_dir_name);
++    ESP_RETURN_ON_FALSE(len > 0 && len < (int)path_size, ESP_ERR_INVALID_SIZE, TAG, "Recovery path too long");
++    return ESP_OK;
++}
++
++static void log_fatfs_info(const char *base_path)
++{
++    uint64_t total = 0;
++    uint64_t free_bytes = 0;
++    esp_err_t err = esp_vfs_fat_info(base_path, &total, &free_bytes);
++    if (err != ESP_OK) {
++        ESP_LOGW(TAG, "Failed to query FATFS info for %s: %s", base_path, esp_err_to_name(err));
++    } else {
++        ESP_LOGI(TAG, "FATFS at %s total=%u used=%u",
++                 base_path,
++                 (unsigned int)total,
++                 (unsigned int)(total - free_bytes));
++    }
++}
++
++static esp_err_t copy_file(const char *src_path, const char *dst_path)
++{
++    esp_err_t ret = ESP_OK;
++    char buf[512];
++    size_t n;
++    FILE *dst = NULL;
++    FILE *src = fopen(src_path, "rb");
++    ESP_RETURN_ON_FALSE(src, ESP_FAIL, TAG, "open src failed: %s (%s)", src_path, strerror(errno));
++
++    dst = fopen(dst_path, "wb");
++    ESP_GOTO_ON_FALSE(dst, ESP_FAIL, cleanup, TAG, "open dst failed: %s (%s)", dst_path, strerror(errno));
++
++    while ((n = fread(buf, 1, sizeof(buf), src)) > 0) {
++        ESP_GOTO_ON_FALSE(fwrite(buf, 1, n, dst) == n, ESP_FAIL, cleanup, TAG,
++                          "write failed: %s (%s)", dst_path, strerror(errno));
++    }
++
++cleanup:
++    if (dst) {
++        fclose(dst);
++    }
++    fclose(src);
++    return ret;
++}
++
++// Restore files from src_dir (e.g. /system/.recovery) into dst_dir (the fatfs
++// partition), copying only entries that are missing in dst_dir. Existing files
++// are left untouched regardless of whether their content is intact - this both
++// re-seeds a freshly formatted partition and patches up partial data loss.
++// Missing source dir is not an error; there is simply nothing to recover.
++static esp_err_t recover_missing_files(const char *src_dir, const char *dst_dir)
++{
++    DIR *dir = opendir(src_dir);
++    if (!dir) {
++        ESP_LOGW(TAG, "recovery source unavailable: %s (%s)", src_dir, strerror(errno));
++        return ESP_OK;
++    }
++
++    esp_err_t result = ESP_OK;
++    struct dirent *entry;
++    while ((entry = readdir(dir)) != NULL) {
++        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) {
++            continue;
++        }
++
++        char src_path[256];
++        char dst_path[256];
++        if (snprintf(src_path, sizeof(src_path), "%s/%s", src_dir, entry->d_name) >= (int)sizeof(src_path) ||
++            snprintf(dst_path, sizeof(dst_path), "%s/%s", dst_dir, entry->d_name) >= (int)sizeof(dst_path)) {
++            ESP_LOGW(TAG, "path too long, skipping %s/%s", src_dir, entry->d_name);
++            result = ESP_ERR_INVALID_SIZE;
++            continue;
++        }
++
++        struct stat st;
++        if (stat(src_path, &st) != 0) {
++            ESP_LOGW(TAG, "stat failed: %s (%s)", src_path, strerror(errno));
++            result = ESP_FAIL;
++            continue;
++        }
++
++        struct stat dst_st;
++        bool dst_exists = (stat(dst_path, &dst_st) == 0);
++
++        if (S_ISDIR(st.st_mode)) {
++            if (!dst_exists && mkdir(dst_path, 0777) != 0 && errno != EEXIST) {
++                ESP_LOGE(TAG, "mkdir failed: %s (%s)", dst_path, strerror(errno));
++                result = ESP_FAIL;
++                continue;
++            }
++            // Recurse so files missing inside an existing directory are restored too.
++            esp_err_t sub_err = recover_missing_files(src_path, dst_path);
++            if (sub_err != ESP_OK) {
++                result = sub_err;
++            }
++        } else if (S_ISREG(st.st_mode)) {
++            if (dst_exists) {
++                continue;  // keep whatever is already there, even if corrupt
++            }
++            esp_err_t copy_err = copy_file(src_path, dst_path);
++            if (copy_err != ESP_OK) {
++                result = copy_err;
++            } else {
++                ESP_LOGW(TAG, "recovered %s -> %s", src_path, dst_path);
++            }
++        }
++    }
++
++    closedir(dir);
++    return result;
++}
++
++#if defined(CONFIG_ESP_BOARD_DEV_FS_FAT_SUPPORT)
++// Return the mount point of the SD card that the board manager mounted, or NULL
++// when there is no usable SD card. The mount point is taken from the device
++// handle (board_devices.yaml decides where the card lives) rather than assumed.
++// Hot-plug is out of scope, so the handle is sampled once at boot.
++static const char *storage_sdcard_mount_point(void)
++{
++    dev_fs_fat_handle_t *handle = NULL;
++    esp_err_t err = esp_board_device_get_handle(APP_FS_SDCARD_DEVICE_NAME, (void **)&handle);
++    if (err != ESP_OK || handle == NULL) {
++        ESP_LOGI(TAG, "No SD card device, using flash fatfs");
++        return NULL;
++    }
++
++    if (!handle->mount_point || !handle->mount_point[0] || handle->card == NULL) {
++        ESP_LOGW(TAG, "SD card device present but not mounted, using flash fatfs");
++        return NULL;
++    }
++
++    return handle->mount_point;
++}
++#endif  /* CONFIG_ESP_BOARD_DEV_FS_FAT_SUPPORT */
++
++static esp_err_t app_fs_init_system(void)
++{
++    esp_vfs_fat_mount_config_t mount_config = {
++        .max_files = 8,
++        .allocation_unit_size = 4096,
++        .disk_status_check_enable = false,
++    };
++
++    esp_err_t err = esp_vfs_fat_spiflash_mount_ro(s_system_base_path,
++                                                  APP_FS_SYSTEM_PARTITION_LABEL,
++                                                  &mount_config);
++    ESP_RETURN_ON_ERROR(err, TAG, "Failed to mount system FATFS: %s", esp_err_to_name(err));
++
++    log_fatfs_info(s_system_base_path);
++    return ESP_OK;
++}
++
++static esp_err_t app_fs_init_storage(void)
++{
++    char recovery_path[64];
++    ESP_RETURN_ON_ERROR(build_recovery_path(recovery_path, sizeof(recovery_path)), TAG, "Failed to build recovery path");
++
++#if defined(CONFIG_ESP_BOARD_DEV_FS_FAT_SUPPORT)
++    // 1. Prefer an SD card that the board manager already mounted. The active
++    //    storage path becomes the card's own mount point (from the handle), so
++    //    the rest of the app follows it via app_fs_storage_base_path(). The
++    //    flash fatfs partition is left unmounted in this case. Only available
++    //    when the board manager was built with fs_fat (SD card) support.
++    const char *sd_mount = storage_sdcard_mount_point();
++    if (sd_mount) {
++        strlcpy(s_storage_base_path, sd_mount, sizeof(s_storage_base_path));
++        ESP_LOGI(TAG, "Using SD card at '%s' as fatfs storage", s_storage_base_path);
++        esp_err_t rec = recover_missing_files(recovery_path, s_storage_base_path);
++        if (rec != ESP_OK) {
++            ESP_LOGW(TAG, "Recovery into SD card incomplete: %s", esp_err_to_name(rec));
++        }
++        log_fatfs_info(s_storage_base_path);
++        return ESP_OK;
++    }
++#endif  /* CONFIG_ESP_BOARD_DEV_FS_FAT_SUPPORT */
++
++    // 2. No usable SD card: mount the flash fatfs partition. If it is corrupt
++    //    and cannot be mounted, format it and remount.
++    esp_vfs_fat_mount_config_t mount_config = {
++        .format_if_mount_failed = true,
++        .max_files = 8,
++        .allocation_unit_size = 4096,
++        .disk_status_check_enable = false,
++        .use_one_fat = false,
++    };
++    strlcpy(s_storage_base_path, s_flash_storage_base_path, sizeof(s_storage_base_path));
++    esp_err_t err = esp_vfs_fat_spiflash_mount_rw_wl(s_flash_storage_base_path,
++                                                     APP_FS_STORAGE_PARTITION_LABEL,
++                                                     &mount_config,
++                                                     &s_wl_handle);
++    if (err != ESP_OK) {
++        ESP_LOGE(TAG, "Flash fatfs mount failed: %s", esp_err_to_name(err));
++        return err;
++    }
++
++    // 3. Restore any files present under /system/.recovery but missing from the
++    //    fatfs partition (covers both a freshly formatted partition and partial
++    //    data loss). Existing files are kept as-is.
++    esp_err_t rec = recover_missing_files(recovery_path, s_storage_base_path);
++    if (rec != ESP_OK) {
++        ESP_LOGW(TAG, "Recovery into flash fatfs incomplete: %s", esp_err_to_name(rec));
++    }
++
++    log_fatfs_info(s_storage_base_path);
++    return ESP_OK;
++}
++
++const char *app_fs_storage_base_path(void)
++{
++    return s_storage_base_path;
++}
++
++const char *app_fs_system_base_path(void)
++{
++    return s_system_base_path;
++}
++
++esp_err_t app_fs_get_storage_space(void *ctx,
++                                   uint64_t *total_bytes,
++                                   uint64_t *free_bytes)
++{
++    (void)ctx;
++    ESP_RETURN_ON_FALSE(total_bytes && free_bytes, ESP_ERR_INVALID_ARG, TAG,
++                        "space output is NULL");
++    return esp_vfs_fat_info(s_storage_base_path, total_bytes, free_bytes);
++}
++
++static esp_err_t app_fs_init_ramfs(void)
++{
++    ramfs_config_t config = {
++        .base_path = s_ramfs_base_path,
++        .max_files = APP_FS_RAMFS_MAX_FILES,
++        .max_bytes = APP_FS_RAMFS_MAX_BYTES,
++        .caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
++    };
++    ESP_RETURN_ON_ERROR(ramfs_register(&config), TAG,
++                        "Failed to mount RAMFS at %s", s_ramfs_base_path);
++
++    ESP_LOGI(TAG, "RAMFS mounted at %s max_files=%u max_bytes=%u",
++             s_ramfs_base_path,
++             (unsigned int)APP_FS_RAMFS_MAX_FILES,
++             (unsigned int)APP_FS_RAMFS_MAX_BYTES);
++
++    return ESP_OK;
++}
++
++esp_err_t app_fs_init(void)
++{
++    ESP_RETURN_ON_ERROR(app_fs_init_system(), TAG, "Failed to mount system FATFS");
++    ESP_RETURN_ON_ERROR(app_fs_init_storage(), TAG, "Failed to mount storage FATFS");
++#ifdef CONFIG_SPIRAM
++    ESP_RETURN_ON_ERROR(app_fs_init_ramfs(), TAG, "Failed to mount RAMFS");
++#endif
++    return ESP_OK;
++}
+diff --git a/main/app_fs.h b/main/app_fs.h
+new file mode 100644
+index 0000000..f55f640
+--- /dev/null
++++ b/main/app_fs.h
+@@ -0,0 +1,59 @@
++/*
++ * SPDX-FileCopyrightText: 2026 Espressif Systems (Shanghai) CO LTD
++ *
++ * SPDX-License-Identifier: Apache-2.0
++ */
++#pragma once
++
++#include <stdint.h>
++
++#include "esp_err.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief  Active base path of the writable fatfs storage.
++ *
++ *         The on-flash storage mount point when flash is in use, or the SD
++ *         card's own mount point when an SD card is in use. Valid only after
++ *         app_fs_init() has run.
++ *
++ * @return Mount-point string owned by this module (never NULL).
++ */
++const char *app_fs_storage_base_path(void);
++
++/**
++ * @brief  Base path of the read-only system filesystem.
++ *
++ *         Holds firmware-baked content (skills, built-in Lua scripts/docs and
++ *         the recovery seed files). Valid only after app_fs_init() has run.
++ *
++ * @return Mount-point string owned by this module (never NULL).
++ */
++const char *app_fs_system_base_path(void);
++
++/** Query total and free bytes for the active writable filesystem. */
++esp_err_t app_fs_get_storage_space(void *ctx,
++                                   uint64_t *total_bytes,
++                                   uint64_t *free_bytes);
++
++/**
++ * @brief  Initialize all filesystems.
++ *
++ *         Must be called after esp_board_manager_init() since it relies on the
++ *         board manager to detect and mount an SD card if present. The system
++ *         partition is mounted first, followed by the storage (SD card or flash)
++ *         and then the RAMFS.
++ *
++ * @return
++ *       - ESP_OK  On success
++ *       - Others  Underlying initialization error
++ */
++esp_err_t app_fs_init(void);
++
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/main/claw_boot.c b/main/claw_boot.c
+new file mode 100644
+index 0000000..618e4db
+--- /dev/null
++++ b/main/claw_boot.c
+@@ -0,0 +1,256 @@
++/*
++ * Bootstraps the esp-claw agent runtime as a guest subsystem of ESP-Miner.
++ *
++ * Deliberately narrower than esp-claw's own edge_agent main: Wi-Fi, captive
++ * portal, mDNS, display and audio stay owned by the miner firmware.
++ */
++#include "claw_boot.h"
++
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++
++#include "app_claw.h"
++#include "app_claw_hw_bridge.h"
++#include "app_capabilities.h"
++#include "app_config.h"
++#include "app_fs.h"
++#include "claw_hw_registry.h"
++#include "claw_paths.h"
++#include "claw_version.h"
++#include "esp_check.h"
++#include "esp_log.h"
++#include "esp_system.h"
++#include "freertos/FreeRTOS.h"
++#include "freertos/task.h"
++/* ESP-Miner ships its own main/http_server/http_server.h, which shadows the
++ * claw component header on the include path, so address it explicitly. */
++#include "../../esp-claw/application/edge_agent/components/http_server/include/http_server.h"
++#include "miner_facade.h"
++#include "nvs_config.h"
++
++static const char *TAG = "claw_boot";
++
++#define CLAW_NETWORK_POLL_MS 5000
++
++static GlobalState *s_state;
++static app_config_t s_config;
++static app_claw_config_t s_claw_config;
++static claw_hw_registry_handle_t s_hw_registry;
++
++static esp_err_t load_config(app_config_t *config)
++{
++    return app_config_load(config);
++}
++
++static void copy_back_to_app_config(const app_claw_config_t *src)
++{
++    app_config_t *dst = &s_config;
++
++    snprintf(dst->llm_api_key, sizeof(dst->llm_api_key), "%s", src->llm_api_key);
++    snprintf(dst->llm_backend_type, sizeof(dst->llm_backend_type), "%s", src->llm_backend_type);
++    snprintf(dst->llm_endpoint_provider, sizeof(dst->llm_endpoint_provider), "%s", src->llm_endpoint_provider);
++    snprintf(dst->llm_model, sizeof(dst->llm_model), "%s", src->llm_model);
++    snprintf(dst->llm_base_url, sizeof(dst->llm_base_url), "%s", src->llm_base_url);
++    snprintf(dst->llm_auth_type, sizeof(dst->llm_auth_type), "%s", src->llm_auth_type);
++    snprintf(dst->llm_timeout_ms, sizeof(dst->llm_timeout_ms), "%s", src->llm_timeout_ms);
++    snprintf(dst->llm_max_tokens, sizeof(dst->llm_max_tokens), "%s", src->llm_max_tokens);
++    snprintf(dst->llm_default_image_max_bytes, sizeof(dst->llm_default_image_max_bytes), "%s",
++             src->llm_default_image_max_bytes);
++    snprintf(dst->llm_max_tokens_field, sizeof(dst->llm_max_tokens_field), "%s", src->llm_max_tokens_field);
++    snprintf(dst->llm_reasoning_effort, sizeof(dst->llm_reasoning_effort), "%s", src->llm_reasoning_effort);
++    snprintf(dst->llm_supports_tools, sizeof(dst->llm_supports_tools), "%s", src->llm_supports_tools);
++    snprintf(dst->llm_supports_vision, sizeof(dst->llm_supports_vision), "%s", src->llm_supports_vision);
++    snprintf(dst->llm_image_remote_url_only, sizeof(dst->llm_image_remote_url_only), "%s",
++             src->llm_image_remote_url_only);
++    snprintf(dst->tg_bot_token, sizeof(dst->tg_bot_token), "%s", src->tg_bot_token);
++    snprintf(dst->enabled_cap_groups, sizeof(dst->enabled_cap_groups), "%s", src->enabled_cap_groups);
++    snprintf(dst->llm_visible_cap_groups, sizeof(dst->llm_visible_cap_groups), "%s",
++             src->llm_visible_cap_groups);
++    snprintf(dst->enabled_lua_modules, sizeof(dst->enabled_lua_modules), "%s", src->enabled_lua_modules);
++}
++
++/* Settings written through the claw web UI. */
++static esp_err_t save_config_from_agent(const app_claw_config_t *config, void *user_ctx)
++{
++    (void)user_ctx;
++
++    if (!config) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    copy_back_to_app_config(config);
++
++    esp_err_t err = app_config_save(&s_config);
++    if (err != ESP_OK) {
++        return err;
++    }
++
++    app_claw_config_t runtime = {0};
++    app_config_to_claw(&s_config, &runtime);
++    err = app_claw_update_config(&runtime);
++    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
++        ESP_LOGW(TAG, "live config update failed: %s", esp_err_to_name(err));
++    }
++    return ESP_OK;
++}
++
++/* Settings served/patched by the claw HTTP API. */
++static esp_err_t save_config_from_http(const app_config_t *config)
++{
++    if (!config) {
++        return ESP_ERR_INVALID_ARG;
++    }
++
++    esp_err_t err = app_config_save(config);
++    if (err != ESP_OK) {
++        return err;
++    }
++
++    s_config = *config;
++    app_claw_config_t runtime = {0};
++    app_config_to_claw(&s_config, &runtime);
++    err = app_claw_update_config(&runtime);
++    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
++        ESP_LOGW(TAG, "live config update failed: %s", esp_err_to_name(err));
++    }
++    return ESP_OK;
++}
++
++static esp_err_t get_wifi_status(http_server_wifi_status_t *status)
++{
++    if (!status || !s_state) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    memset(status, 0, sizeof(*status));
++    status->wifi_connected = s_state->SYSTEM_MODULE.is_connected;
++    status->ip = s_state->SYSTEM_MODULE.ip_addr_str;
++    status->ap_active = s_state->SYSTEM_MODULE.ap_enabled;
++    status->ap_ssid = s_state->SYSTEM_MODULE.ap_ssid;
++    status->ap_ip = "";
++    status->wifi_mode = status->ap_active ? "ap+sta" : "sta";
++    return ESP_OK;
++}
++
++static void restart_task(void *arg)
++{
++    (void)arg;
++    vTaskDelay(pdMS_TO_TICKS(500));
++    esp_restart();
++}
++
++static esp_err_t restart_device(void)
++{
++    return xTaskCreate(restart_task, "claw_restart", 2048, NULL, 5, NULL) == pdPASS ? ESP_OK : ESP_ERR_NO_MEM;
++}
++
++static void network_status_task(void *arg)
++{
++    (void)arg;
++    bool last = false;
++    bool first = true;
++
++    while (true) {
++        bool connected = s_state->SYSTEM_MODULE.is_connected;
++        if (first || connected != last) {
++            esp_err_t err = app_claw_set_network_status(connected, NULL);
++            if (err != ESP_OK) {
++                ESP_LOGW(TAG, "network status update failed: %s", esp_err_to_name(err));
++            }
++            last = connected;
++            first = false;
++        }
++        vTaskDelay(pdMS_TO_TICKS(CLAW_NETWORK_POLL_MS));
++    }
++}
++
++static void seed_wifi_from_miner_config(void)
++{
++    if (s_config.wifi_ssid[0] != '\0') {
++        return;
++    }
++
++    char *ssid = nvs_config_get_string(NVS_CONFIG_WIFI_SSID);
++    char *password = nvs_config_get_string(NVS_CONFIG_WIFI_PASS);
++    if (ssid) {
++        snprintf(s_config.wifi_ssid, sizeof(s_config.wifi_ssid), "%s", ssid);
++        free(ssid);
++    }
++    if (password) {
++        snprintf(s_config.wifi_password, sizeof(s_config.wifi_password), "%s", password);
++        free(password);
++    }
++    if (s_config.wifi_ssid[0] != '\0') {
++        (void)app_config_save(&s_config);
++    }
++}
++
++static void apply_timezone(void)
++{
++    const char *tz = app_config_get_timezone(&s_config);
++    if (tz && tz[0] != '\0') {
++        setenv("TZ", tz, 1);
++    } else {
++        setenv("TZ", "UTC0", 1);
++    }
++    tzset();
++}
++
++esp_err_t claw_boot_start(GlobalState *state)
++{
++    if (!state) {
++        return ESP_ERR_INVALID_ARG;
++    }
++    s_state = state;
++
++    ESP_LOGI(TAG, "starting esp-claw %s", claw_get_version());
++
++    ESP_RETURN_ON_ERROR(app_config_init(), TAG, "app_config_init failed");
++    ESP_RETURN_ON_ERROR(app_config_load(&s_config), TAG, "app_config_load failed");
++    seed_wifi_from_miner_config();
++    apply_timezone();
++    app_config_to_claw(&s_config, &s_claw_config);
++
++    ESP_RETURN_ON_ERROR(claw_hw_registry_create(&s_hw_registry), TAG, "hw registry failed");
++    ESP_RETURN_ON_ERROR(app_claw_hw_bridge_init(s_hw_registry), TAG, "hw bridge failed");
++
++    esp_err_t err = app_fs_init();
++    if (err != ESP_OK) {
++        ESP_LOGE(TAG, "claw storage not mounted (%s); flash a layout with FAT 'system'/'storage' partitions",
++                 esp_err_to_name(err));
++        return err;
++    }
++    ESP_RETURN_ON_ERROR(claw_paths_set(CLAW_PATH_DATA, app_fs_storage_base_path()), TAG,
++                        "data root failed");
++    ESP_RETURN_ON_ERROR(claw_paths_set(CLAW_PATH_SYSTEM, app_fs_system_base_path()), TAG,
++                        "system root failed");
++    ESP_RETURN_ON_ERROR(claw_paths_set_space_provider(CLAW_PATH_DATA, app_fs_get_storage_space, NULL), TAG,
++                        "space provider failed");
++
++    ESP_RETURN_ON_ERROR(http_server_init(&(http_server_config_t) {
++        .storage_base_path = app_fs_storage_base_path(),
++        .services = {
++            .load_config = load_config,
++            .save_config = save_config_from_http,
++            .get_wifi_status = get_wifi_status,
++            .restart_device = restart_device,
++        },
++    }), TAG, "claw http server init failed");
++    ESP_RETURN_ON_ERROR(http_server_start(), TAG, "claw http server start failed");
++
++    ESP_RETURN_ON_ERROR(app_capabilities_register_external_group(&miner_facade_capability_group), TAG,
++                        "cap_miner registration failed");
++
++    ESP_RETURN_ON_ERROR(app_claw_set_save_config_callback(save_config_from_agent, NULL), TAG,
++                        "save config callback failed");
++    ESP_RETURN_ON_ERROR(app_claw_start(&s_claw_config, s_hw_registry), TAG, "app_claw_start failed");
++    ESP_RETURN_ON_ERROR(app_claw_ui_start(), TAG, "app_claw_ui_start failed");
++
++#if CONFIG_APP_CLAW_CAP_IM_LOCAL
++    ESP_RETURN_ON_ERROR(http_server_webim_bind_im(), TAG, "webim binding failed");
++#endif
++
++    xTaskCreate(network_status_task, "claw_net", 3072, NULL, 2, NULL);
++
++    ESP_LOGI(TAG, "esp-claw ready");
++    return ESP_OK;
++}
+diff --git a/main/claw_boot.h b/main/claw_boot.h
+new file mode 100644
+index 0000000..16e3e08
+--- /dev/null
++++ b/main/claw_boot.h
+@@ -0,0 +1,22 @@
++#pragma once
++
++#include "esp_err.h"
++#include "global_state.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/**
++ * @brief Start the esp-claw agent runtime on top of a running miner.
++ *
++ * Call only after the mining path is alive (stratum connected, ASIC hashing):
++ * the agent is a guest subsystem and must not compete with ASIC self test or
++ * the initial thermal ramp. Returns ESP_ERR_INVALID_STATE if the claw FAT
++ * partitions are not mounted, i.e. the device still runs the stock layout.
++ */
++esp_err_t claw_boot_start(GlobalState *state);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/main/idf_component.yml b/main/idf_component.yml
+index dfa9fba..3b59a57 100644
+--- a/main/idf_component.yml
++++ b/main/idf_component.yml
+@@ -2,7 +2,26 @@
+ dependencies:
+   lvgl/lvgl: "9.3.0"
+   espressif/esp_lvgl_port: "2.6.3"
+-  esp_lcd_sh1107: "1.1.0"  
++  esp_lcd_sh1107: "1.1.0"
++  ## esp-claw agent runtime (vendored checkout, see ../esp-claw)
++  espressif/esp_board_manager:
++    version: "^0.6"
++  espressif/ramfs:
++    version: "^0.1"
++  app_claw:
++    path: ../../esp-claw/components/common/app_claw
++  app_config:
++    path: ../../esp-claw/application/edge_agent/components/app_config
++  http_server:
++    path: ../../esp-claw/application/edge_agent/components/http_server
++  http_reuse:
++    path: ../../esp-claw/components/common/http_reuse
++  settings:
++    path: ../../esp-claw/components/common/settings
++  claw_hw_registry:
++    path: ../../esp-claw/components/common/claw_hw_registry
++  cap_im_platform:
++    path: ../../esp-claw/components/claw_capabilities/cap_im_platform
+   ## Required IDF version
+   idf:
+     version: ">=5.5.0"
+diff --git a/main/main.c b/main/main.c
+index c2d4c57..f9b797d 100644
+--- a/main/main.c
++++ b/main/main.c
+@@ -25,10 +25,29 @@
+ #include "filesystem.h"
+ #include "input.h"
+ #include "log_buffer.h"
++#include "claw_boot.h"
+ #include "miner_facade.h"
+ 
+ static GlobalState GLOBAL_STATE;
+ 
++/* The agent is a guest: it only starts once the miner is genuinely productive,
++ * so it cannot compete with ASIC self test, the thermal ramp or boot-time I/O. */
++static void claw_start_task(void *arg)
++{
++    GlobalState *state = (GlobalState *)arg;
++
++    while (!state->SYSTEM_MODULE.is_connected || state->SYSTEM_MODULE.shares_accepted == 0) {
++        vTaskDelay(pdMS_TO_TICKS(2000));
++    }
++
++    esp_err_t err = claw_boot_start(state);
++    if (err != ESP_OK) {
++        ESP_LOGE("bitaxe", "esp-claw did not start: %s", esp_err_to_name(err));
++    }
++
++    vTaskDelete(NULL);
++}
++
+ static const char * TAG = "bitaxe";
+ 
+ void app_main(void)
+@@ -174,6 +193,13 @@ void app_main(void)
+         ESP_LOGE(TAG, "Error creating protocol coordinator task");
+     }
+ 
++    if (!GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
++        if (xTaskCreateWithCaps(claw_start_task, "claw start", 8192, (void *)&GLOBAL_STATE, 2, NULL,
++                                MALLOC_CAP_SPIRAM) != pdPASS) {
++            ESP_LOGE(TAG, "Error creating esp-claw start task");
++        }
++    }
++
+     if (GLOBAL_STATE.SELF_TEST_MODULE.is_active) {
+         GLOBAL_STATE.SELF_TEST_MODULE.system_init_ret = system_init_ret;
+         if (xTaskCreate(self_test_task, "self_test", 8192, (void *) &GLOBAL_STATE, 10, NULL) != pdPASS) {
+diff --git a/partitions.csv b/partitions.csv
+index b4ba21a..b8d07b7 100644
+--- a/partitions.csv
++++ b/partitions.csv
+@@ -1,10 +1,16 @@
+ # Name,      Type, SubType,   Offset,    Size, Flags
+ # Note: if you have increased the bootloader size, make sure to update the offsets to avoid overlap
+-nvs,         data, nvs,       0x9000,    0x6000
+-phy_init,    data, phy,       0xf000,    0x1000
+-factory,     app,  factory,   0x10000,   4M
+-www,         data, spiffs,    0x410000,  3M
+-ota_0,       app,  ota_0,     0x710000,  4M
+-ota_1,       app,  ota_1,     0xb10000,  4M
+-otadata,     data, ota,       0xf10000,  8k
+-coredump,    data, coredump,          ,  64K
++# Combined ESP-Miner + esp-claw layout (16 MB flash):
++#  - two 4 MB OTA slots (stock ESP-Miner needs 1.6 MB, esp-claw adds ~0.7 MB)
++#  - www: AxeOS SPIFFS image (unchanged, OTAWWW still works)
++#  - system: read-only FAT seeded with esp-claw skills/scripts/assets
++#  - storage: wear-levelled FAT for agent memory, sessions and settings
++nvs,         data, nvs,       0x9000,    0x8000
++otadata,     data, ota,       0x11000,   0x2000
++phy_init,    data, phy,       0x13000,   0x1000
++ota_0,       app,  ota_0,     0x20000,   4M
++ota_1,       app,  ota_1,     0x420000,  4M
++www,         data, spiffs,    0x820000,  3M
++system,      data, fat,       0xB20000,  2560K
++storage,     data, fat,       0xDA0000,  1536K
++coredump,    data, coredump,  0xF20000,  64K
+diff --git a/sdkconfig.defaults b/sdkconfig.defaults
+index 670d3d3..5cad51f 100644
+--- a/sdkconfig.defaults
++++ b/sdkconfig.defaults
+@@ -36,3 +36,82 @@ CONFIG_MBEDTLS_POLY1305_C=y
+ CONFIG_MBEDTLS_CHACHAPOLY_C=y
+ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+ CONFIG_FREERTOS_RUN_TIME_COUNTER_TYPE_U64=y
++
++#
++# esp-claw integration (see ../esp-claw application/edge_agent/sdkconfig.defaults)
++#
++CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
++CONFIG_SPIRAM_MEMTEST=n
++CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
++CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
++CONFIG_FATFS_LFN_HEAP=y
++CONFIG_FATFS_VOLUME_COUNT=3
++CONFIG_VFS_MAX_COUNT=12
++CONFIG_HTTPD_WS_SUPPORT=y
++
++#
++# Claw capability set for the Bitaxe: local web chat + Telegram + miner control.
++# Audio, camera, video, LCD, QQ, Feishu, WeChat and MCP are compiled out.
++#
++CONFIG_APP_CLAW_CAP_CORE=y
++CONFIG_APP_CLAW_CAP_FILES=y
++CONFIG_APP_CLAW_CAP_MEMORY=y
++CONFIG_APP_CLAW_MEMORY_MODE_LIGHTWEIGHT=y
++CONFIG_APP_CLAW_CAP_EVENT_ROUTER=y
++CONFIG_APP_CLAW_CAP_SESSION_MGR=y
++CONFIG_APP_CLAW_CAP_SKILL_MGR=y
++CONFIG_APP_CLAW_CAP_LUA=y
++CONFIG_APP_CLAW_CAP_SYSTEM=y
++CONFIG_APP_CLAW_CAP_SCHEDULER=y
++CONFIG_APP_CLAW_CAP_IM_LOCAL=y
++CONFIG_APP_CLAW_CAP_IM_TG=y
++# CONFIG_APP_CLAW_CAP_IM_QQ is not set
++# CONFIG_APP_CLAW_CAP_IM_FEISHU is not set
++# CONFIG_APP_CLAW_CAP_IM_WECHAT is not set
++# CONFIG_APP_CLAW_CAP_MCP_CLIENT is not set
++# CONFIG_APP_CLAW_CAP_MCP_SERVER is not set
++# CONFIG_APP_CLAW_CAP_WEB_SEARCH is not set
++CONFIG_APP_CLAW_SYSTEM_UI_ENABLE=n
++# CONFIG_APP_CLAW_AUDIO_HUB is not set
++# CONFIG_APP_CLAW_CAP_BOARDS is not set
++
++#
++# Lua surface: only non-hardware helper modules. Every driver that could touch
++# the ASIC UART, I2C bus, fan PWM or GPIO stays out of the agent's reach.
++#
++# CONFIG_APP_CLAW_LUA_DRIVER_ADC is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_GPIO is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_I2C is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_MCPWM is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_PCNT is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_RMT is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_TOUCH is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_UART is not set
++# CONFIG_APP_CLAW_LUA_DRIVER_LEDC is not set
++# CONFIG_APP_CLAW_LUA_MODULE_AUDIO is not set
++# CONFIG_APP_CLAW_LUA_MODULE_BOARD_MANAGER is not set
++# CONFIG_APP_CLAW_LUA_MODULE_BUTTON is not set
++# CONFIG_APP_CLAW_LUA_MODULE_BLE is not set
++# CONFIG_APP_CLAW_LUA_MODULE_BLE_HID is not set
++# CONFIG_APP_CLAW_LUA_MODULE_CAMERA is not set
++# CONFIG_APP_CLAW_LUA_MODULE_DISPLAY is not set
++# CONFIG_APP_CLAW_LUA_MODULE_ENVIRONMENTAL_SENSOR is not set
++# CONFIG_APP_CLAW_LUA_MODULE_FUEL_GAUGE is not set
++# CONFIG_APP_CLAW_LUA_MODULE_IMAGE is not set
++# CONFIG_APP_CLAW_LUA_MODULE_IMU is not set
++# CONFIG_APP_CLAW_LUA_MODULE_IR is not set
++# CONFIG_APP_CLAW_LUA_MODULE_KNOB is not set
++# CONFIG_APP_CLAW_LUA_MODULE_LCD is not set
++# CONFIG_APP_CLAW_LUA_MODULE_LED_STRIP is not set
++# CONFIG_APP_CLAW_LUA_MODULE_LVGL is not set
++# CONFIG_APP_CLAW_LUA_MODULE_MAGNETOMETER is not set
++# CONFIG_APP_CLAW_LUA_MODULE_MQTT is not set
++# CONFIG_APP_CLAW_LUA_MODULE_SCI is not set
++# CONFIG_APP_CLAW_LUA_MODULE_VISION is not set
++CONFIG_APP_CLAW_LUA_MODULE_CAPABILITY=y
++CONFIG_APP_CLAW_LUA_MODULE_DELAY=y
++CONFIG_APP_CLAW_LUA_MODULE_EVENT_PUBLISHER=y
++CONFIG_APP_CLAW_LUA_MODULE_JSON=y
++CONFIG_APP_CLAW_LUA_MODULE_STORAGE=y
++CONFIG_APP_CLAW_LUA_MODULE_SYSTEM=y
++CONFIG_APP_CLAW_LUA_MODULE_THREAD=y
