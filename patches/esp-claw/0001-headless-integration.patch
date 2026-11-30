@@ -43,10 +43,10 @@ index b292e93..d4eded9 100644
      double usage_percent = 0;
  
 diff --git a/components/claw_modules/claw_core/src/claw_task.c b/components/claw_modules/claw_core/src/claw_task.c
-index 6b45b91..cad8de9 100644
+index 6b45b91..e0be757 100644
 --- a/components/claw_modules/claw_core/src/claw_task.c
 +++ b/components/claw_modules/claw_core/src/claw_task.c
-@@ -72,6 +72,28 @@ static UBaseType_t claw_task_memory_caps(claw_task_stack_policy_t policy)
+@@ -72,6 +72,47 @@ static UBaseType_t claw_task_memory_caps(claw_task_stack_policy_t policy)
      return MALLOC_CAP_INTERNAL;
  }
  
@@ -57,6 +57,23 @@ index 6b45b91..cad8de9 100644
 + */
 +#define CLAW_TASK_HOST_CORE         0
 +#define CLAW_TASK_HOST_MAX_PRIORITY 4
++
++/* Tasks that never touch flash (no NVS, no FAT, no OTA) can keep a PSRAM stack
++ * safely; everything else must use internal RAM on this host. */
++static const char *const s_psram_safe_tasks[] = {
++    "tg_poll",
++    NULL,
++};
++
++static bool claw_task_is_psram_safe(const char *name)
++{
++    for (size_t i = 0; s_psram_safe_tasks[i]; i++) {
++        if (strcmp(s_psram_safe_tasks[i], name) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
 +
 +static void claw_task_apply_host_policy(claw_task_config_t *config)
 +{
@@ -69,13 +86,15 @@ index 6b45b91..cad8de9 100644
 +    /* Agent tasks persist memory and skills to FAT/NVS. ESP-IDF asserts when a
 +     * task with a PSRAM stack disables the cache for a flash operation, so keep
 +     * agent stacks in internal RAM on this board. */
-+    config->stack_policy = CLAW_TASK_STACK_INTERNAL_ONLY;
++    if (!claw_task_is_psram_safe(config->name)) {
++        config->stack_policy = CLAW_TASK_STACK_INTERNAL_ONLY;
++    }
 +}
 +
  BaseType_t claw_task_create(const claw_task_config_t *config,
                              TaskFunction_t task_func,
                              void *arg,
-@@ -84,6 +106,7 @@ BaseType_t claw_task_create(const claw_task_config_t *config,
+@@ -84,6 +125,7 @@ BaseType_t claw_task_create(const claw_task_config_t *config,
          return errCOULD_NOT_ALLOCATE_REQUIRED_MEMORY;
      }
  
@@ -97,13 +116,23 @@ index 2af9dac..e0ab520 100644
          console
  )
 diff --git a/components/common/app_claw/Kconfig b/components/common/app_claw/Kconfig
-index 3bfc144..4e943c9 100644
+index 3bfc144..c177597 100644
 --- a/components/common/app_claw/Kconfig
 +++ b/components/common/app_claw/Kconfig
-@@ -48,6 +48,19 @@ menu "App Claw Config"
+@@ -48,6 +48,29 @@ menu "App Claw Config"
  
      menu "App Claw Capabilities"
  
++    config APP_CLAW_EVENT_ROUTER_STACK_SIZE
++        int "Event router task stack size"
++        range 4096 65536
++        default 8192
++        help
++            The router executes rule actions inline: capability calls (including
++            TLS sends), session-id building and agent submission. IM traffic
++            needs considerably more than the default on hosts with large
++            session catalogs or TLS in the same task.
++
 +    config APP_CLAW_AUDIO_HUB
 +        bool "Link audio hub (decoders/players)"
 +        default y
@@ -121,7 +150,7 @@ index 3bfc144..4e943c9 100644
              bool "Enable files capability"
              default y
 diff --git a/components/common/app_claw/app_claw.c b/components/common/app_claw/app_claw.c
-index 78bb0e5..e12b09d 100644
+index 78bb0e5..6509be6 100644
 --- a/components/common/app_claw/app_claw.c
 +++ b/components/common/app_claw/app_claw.c
 @@ -4,7 +4,9 @@
@@ -154,6 +183,15 @@ index 78bb0e5..e12b09d 100644
  
  static esp_err_t app_claw_ensure_config_lock(void)
  {
+@@ -837,7 +845,7 @@ esp_err_t app_claw_start(const app_claw_config_t *config, claw_hw_registry_handl
+ #if CONFIG_APP_CLAW_CAP_EVENT_ROUTER
+     claw_event_router_config_t router_config = {
+         .rules_path = NULL,
+-        .task_stack_size = 8 * 1024,
++        .task_stack_size = CONFIG_APP_CLAW_EVENT_ROUTER_STACK_SIZE,
+         .task_priority = 5,
+         .task_core = tskNO_AFFINITY,
+         .agent_submit_timeout_ms = 1000,
 diff --git a/components/common/app_claw/idf_component.yml b/components/common/app_claw/idf_component.yml
 index bf773af..fa87b9b 100644
 --- a/components/common/app_claw/idf_component.yml

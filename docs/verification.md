@@ -169,6 +169,40 @@ build (claw HTTP stack 16 KB internal, claw CLI off):
 (The 1057 GH/s seen right after an earlier flash was a 30 s post-boot reading,
 before the fan ramp and the 1 m average settled.)
 
+## Fifth crash: Telegram messages rebooted the miner
+
+Reported by the owner: connecting Telegram and sending a message rebooted the
+device. Captured on the USB console:
+
+```
+***ERROR*** A stack overflow in task event_router has been detected.
+```
+
+Root cause: IM traffic is handled by `claw_event_router`, which executes rule
+actions **inline** — building the session id (FAT + JSON), submitting the agent
+request and sending the TLS reply. That task was hardcoded to an 8 KB stack
+(`CLAW_EVENT_ROUTER_DEFAULT_STACK` / `8 * 1024` in `app_claw.c`). Web chat
+bypasses the router (it posts straight to the session manager), which is exactly
+why only Telegram crashed.
+
+Fix, in two attempts:
+
+1. Raising the stack to 16 KB failed to even allocate — internal RAM only had
+   ~14 KB free, so `app_claw_start` returned `Failed to start event router` and
+   the agent refused to start. Internal RAM is the hard budget on this board.
+2. Final: stack is Kconfig-tunable (`APP_CLAW_EVENT_ROUTER_STACK_SIZE`) and set
+   to **12 KB**; the claw HTTP stack was trimmed 16 → 12 KB; and `tg_poll`
+   (pure network, no flash access) is allowed to keep a PSRAM stack, which
+   returns internal RAM to the router.
+
+Verified: 3 Telegram messages in one session, **no resets**, the agent answered
+over Telegram (`completion request=1000002 status=done`), mining steady at
+~1082 GH/s, 0 % errors, 17 min uptime and free internal RAM flat at 14 KB.
+
+Also enabled `CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH` (the 64K coredump partition
+already existed) so future panics survive without a live console, and documented
+the recovery for a half-written flash in [flashing.md](flashing.md).
+
 ## Not verified in this session
 
 * LLM-driven chat end-to-end. The harness reaches the point of writing the LLM

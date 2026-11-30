@@ -110,3 +110,33 @@ agent picks up the new endpoint.
 OpenRouter specifics: use backend type **OpenAI compatible**, model id from
 `https://openrouter.ai/api/v1/models` (for example `openrouter/free`), auth type
 `bearer`, and `max_tokens_field` = `max_completion_tokens`.
+
+## Recovery: device silent after an interrupted flash
+
+If a flash is aborted (cable bumped, port busy) the app can be left half-written:
+the device is then unreachable on Wi-Fi, and the app console prints nothing even
+though `esptool flash_id` still answers. Flash the **complete** image set:
+
+```bash
+cd src/esp-miner/build
+esptool.py --chip esp32s3 -p /dev/ttyACM0 -b 460800 \
+    --before default_reset --after hard_reset write_flash @flash_args
+```
+
+`flash_args` includes bootloader, partition table, `ota_data_initial`, the app,
+AxeOS `www` and both claw FAT images; NVS (pool + Wi-Fi + agent settings) is
+preserved.
+
+## Crash diagnostics
+
+Coredumps are written to the `coredump` partition on panic:
+
+```bash
+esptool.py --chip esp32s3 -p /dev/ttyACM0 read_flash 0xF20000 0x10000 /tmp/coredump.bin
+python -m esp_coredump info_corefile --core /tmp/coredump.bin \
+    --core-format elf --obj src/esp-miner/build/esp-miner.elf
+```
+
+Stack overflows and asserts also print to the USB-JTAG console; capture them
+with a plain serial reader at 115200 baud (write chunks straight to disk, since
+a panic resets the port).
